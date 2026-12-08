@@ -119,6 +119,8 @@ test('when no clue does it alone, the clues together are raised; before the test
   assert.deepEqual(Object.values(marks.clues).map(item=>item.risk),['high','low','high','low']);
   assert.deepEqual(marks.clues['clue-2'].raised,{from:'low',by:'address_guess_combined'});
   assert.equal(toInspection(together,{status:'completed'}).riskFactors[2].description,`Maples in autumn colour ${RAISED_NOTE}`);
+  // The card wording of a raised clue carries the note as well.
+  assert.equal(toInspection({...together,display:{clues:{'clue-2':{label:'단풍 든 나무',reason:'가을 단풍'}}}},{status:'completed'}).riskFactors[2].display.reason,`가을 단풍 ${RAISED_NOTE}`);
   // Not tried alone yet: the combination is listed, no clue is raised.
   const untested=run({guessClues:used});
   assert.equal(guessCombination(untested).mode,'untested');

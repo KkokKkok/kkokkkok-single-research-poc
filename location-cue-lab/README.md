@@ -49,6 +49,7 @@ cd "C:\KKokKKok\KkokKkok-Research-PoC\location-cue-lab"
    | `ANALYSIS_EFFORT` | `medium` | `low`~`max` |
    | `ANALYSIS_PORT` | `3001` | |
    | `ANALYSIS_INCLUDE_MASKS` | `true` | `false`면 마스크 단계와 응답의 마스크를 뺍니다 |
+   | `ANALYSIS_DISPLAY` | `true` | 앱의 단서 카드에 띄울 명사형 문구(`riskFactors[].display`: 무엇인지 + 근거 한 줄)를 만듭니다. 주의·높음 단서가 있는 사진마다 글만 보는 호출 1회이고, 영역을 찾는 동안 함께 돕니다. `false`면 건너뛰고 앱은 예전처럼 규칙 문구와 단서 문장을 보여 줍니다 |
    | `ANALYSIS_LLM` | `claude` | `openai`면 연구용 CLI의 OpenAI 경로를 씁니다 |
    | `ANALYSIS_BIND_HOST`, `ANALYSIS_API_HOSTS` | `127.0.0.1`, 없음 | 다른 컴퓨터·컨테이너에서 호출받을 때만 설정합니다. `ANALYSIS_API_HOSTS`에 없는 Host 헤더는 403입니다 |
 

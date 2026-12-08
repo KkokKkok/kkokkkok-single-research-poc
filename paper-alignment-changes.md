@@ -3903,3 +3903,123 @@ node scripts/mask-experiment.mjs score   --name m1
   - 서버 직접 검사 1회: 136.5초 (추출 12.8, 규칙 10.5, 영역 90.8, 마스크 22.2). 이 검사에서는 OCR이 인용 글자를 모두 찾아 다시 읽기 대상이 0개였습니다 (0초).
   - 직전 기록(글자를 못 찾은 단서 1개)에 다시 읽기만 따로 실행: 21.9초 (모델 2.9, OCR 1번 18.8). 읽지 못해 모델 상자 1개가 붙었습니다.
 - 바뀐 파일: `location-cue-lab/analysis-server.mjs`, `lib/paper-text-recheck.mjs`, `lib/paper-runner.mjs`, `tests/paper-text-recheck.test.mjs`
+
+## 서비스: 앱 단서 카드 문구를 명사형으로 (2026-12-08, 사용자 결정)
+
+논문 단계가 아닙니다. 논문의 Detector 프롬프트와 규칙표 판정 프롬프트는 한 글자도 바꾸지 않았고, 화면에 띄울 문구만 따로 만드는 단계를 하나 더했습니다. 사용자가 "단독 분석에서 프론트에 띄우는 방식이 너무 서술형"이라며 명사형 예시 20개(대상 + 근거 한 줄)를 본 뒤 그 방식으로 바꾸라고 했습니다.
+
+| | 전 | 후 |
+|---|---|---|
+| 카드 제목 | 규칙표 행 문구 (`rule.situation`, 예: "비체인 상호 전체가 읽힘 (흔하지 않은 이름)") | 단서가 무엇인지를 적은 명사구 (예: `건물 옥상 간판 "한빛정형외과"`) |
+| 카드 본문 | 추출 모델의 문장(`clue.detail`) + "판단 근거: " + 규칙 단계의 문장(`rule.basis`) | 근거 한 줄. 명사구 1~3개를 " · "로 이음 (예: `기관명 전체 판독 · 흔하지 않은 이름`) |
+| 모델 호출 | 추출 → 규칙 → 영역(검출 문구, 필요하면 다시 읽기·짚기) | 같음 + 문구 1회. 글만 보내고, 주의·높음 단서가 있는 사진에서만, 영역 단계와 동시에 돕니다 |
+| 분석 서버 응답 | `riskFactors[].title`, `description`, `modelReason` | 세 값은 그대로 + `riskFactors[].display = {title, reason}` (없으면 `null`) |
+| 앱 (결과 화면, 편집 화면의 단서 목록) | `title` / `description` + "판단 근거: " + `modelReason` | `display`가 있으면 `display.title` / `display.reason`, 없으면 전과 같음 |
+
+- 문구를 따로 만드는 이유: 제목(`title`)과 본문(`description`)은 화면만 읽는 값이 아닙니다. 백엔드의 보호 편집 프롬프트(`EditPromptBuilder`)와 누적 분석의 단서 이름(`CumulativeAnalysisService`, `CumulativeRemoteMapper`)이 같은 문자열을 읽고, `clue.detail`의 따옴표 속 글자는 OCR이 찾는 대상이며 규칙 단계가 판정하는 글입니다. 그래서 그 값들은 두고 새 필드를 더했습니다.
+- 규칙 단계의 답 양식에 문구를 얹지 않은 이유: 2026-12-05에 답 양식만 바꿔도 판정이 달라지는 것을 쟀습니다(행 번호로 답하는 양식: Sonnet 5.5에서 등급이 갈리는 비율 2.5% → 5.7%, 채택하지 않음). 등급에 영향이 없도록 판정이 끝난 뒤의 별도 호출로 했습니다.
+- 대상: 앱이 목록에 띄우는 단서만(규칙표 판정이 주의·높음). 낮음 단서는 문구를 만들지 않고 `display`가 `null`입니다. 띄울 단서가 없는 사진은 호출하지 않습니다.
+- 모델에 주는 것: 단서의 `id`, `category`, `detail`과 그 판정의 `situation`, `basis`. 사진은 보내지 않습니다.
+- 받은 문구를 거르는 규칙 (`parseDisplayAnswer`): 문구가 없거나(`MISSING`, `EMPTY`), 80자를 넘거나(`TOO_LONG`), 제목이 따옴표에 넣은 글자가 그 단서의 글 어디에도 없으면(`QUOTE_NOT_IN_CLUE`: 번역했거나 고쳐 쓴 이름을 "사진에 적힌 글자"로 보이지 않게 함) 그 단서의 문구는 버리고 앱은 예전 문구를 보여 줍니다. 버린 단서가 있거나 답을 읽을 수 없으면 한 번 더 묻고, 단서마다 먼저 쓸 수 있었던 답을 씁니다. 문장처럼 끝난 문구(있음·보임·~다 등)는 예전 문구보다 여전히 짧으므로 그대로 쓰고 개수만 셉니다(`flagged`).
+- 실패했을 때: 문구 단계의 실패는 기록의 오류 목록에 `display:…` 한 줄로만 남고, 검사는 완료되며 앱은 예전 문구를 보여 줍니다. 결과의 "일부" 표시(`pipelineStages`)에는 영향이 없습니다.
+- 판정이 바뀌면: 문구에는 어느 판정 때 쓴 것인지(`rulesCreatedAt`)를 적어 두고, 판정을 다시 하면 그 문구는 쓰지 않습니다(`currentDisplay`).
+- 끄기: `ANALYSIS_DISPLAY=false`. 그러면 호출하지 않고 앱은 예전 문구를 보여 줍니다.
+- 저장된 기록에 따로 돌리기: `node scripts/paper.mjs display (--all | <runId> ...) [--force]`. `--handoff`도 됩니다.
+
+### 논문과의 차이
+
+- 논문에 없는 단계입니다. 논문의 Detector 출력(`category`, `detail`)과 그 프롬프트는 건드리지 않았습니다.
+- 사진마다 글만 보는 모델 호출이 최대 1회 늘었습니다(주의·높음 단서가 없으면 0회, 답을 버리면 2회).
+
+### 검증
+
+테스트 개수는 이 커밋 기준입니다. 대역 확인, 서버 조회, 실제 API 확인은 아직 커밋하지 않은 다른 분석 서버 작업(OCR 먼저 돌리기, 완료 뒤 증거 단계 등)이 함께 들어 있는 작업 폴더에서 했습니다. 문구 단계의 코드는 같습니다.
+
+- 분석 서버 테스트 141개(8개 추가: 문구 프롬프트·거르기·다시 묻기, 기록에 붙이기, 응답 필드, 서버에서 영역 단계와 함께 도는 것과 실패해도 완료되는 것) 가운데 140개 통과. 나머지 1개는 거리 계산 엔진 확인(`the distance engine is the WGS84 geodesic`)으로, 저장소에 없는 `private-data`의 Python 패키지가 필요해서 새로 받은 사본에서는 이 변경 전에도 똑같이 실패합니다. 이 테스트의 모델은 가짜 응답입니다.
+- 안드로이드(JDK 21): `:app:assembleDebug` 성공, `:app:testDebugUnitTest` 58개 통과(1개 추가: `display`가 있으면 그것을, 없거나 비었으면 예전 문구를 보여 줌). `:app:lintDebug`는 `local.properties` 1번 줄의 경로 표기 오류 1건으로 실패합니다(이번에 바꾼 파일의 오류 아님).
+- 대역으로 프롬프트 확인 (`transport: handoff`, 실제 API 호출 아님): 저장된 평가 기록 12장(`solo-eval/g-fable-med-r1`)의 사본에 `display --all --handoff claude-fable-5-2`를 돌리고, 요청 10건을 요청마다 새 에이전트 하나가 프롬프트만 읽고 답했습니다(약 79만 토큰). 주의·높음 단서가 없는 2장은 요청이 만들어지지 않았습니다.
+
+  | 단서 30개 | 결과 |
+  |---|---|
+  | 문구가 만들어짐 | 30 |
+  | 걸러짐 (없음·너무 김·단서에 없는 글자를 따옴표에 넣음) | 0 |
+  | 문장처럼 끝남 | 0 |
+  | 다시 물은 요청 | 0 / 10 |
+  | 카드 글자 수 (제목 + 본문) | 전 평균 144자(최대 263) → 후 평균 56자(최대 68) |
+  | 제목 / 근거 | 평균 30자(최대 38) / 평균 26자(최대 30) |
+  | 제목 형태 | 따옴표에 사진 글자 16개, "(… 추정)" 9개, "추정 위치: "·"추정 기관: " 7개 |
+  | 근거 구 개수 | 2개 20건, 3개 10건 |
+
+  대역은 이 세션의 추론 강도로 답했고(서비스 기본값은 medium), 에이전트 도구를 거친 답이라 API의 답과 같다고 볼 수는 없습니다.
+- 그 사본을 실제 분석 서버(`createAnalysisApp`, 모델·도구 없이)로 띄워 12장을 조회: 단서 122개 중 주의·높음 30개에만 `display`가 실렸고 낮음 92개는 `null`, `title`·`description`·`modelReason`은 122개 모두 전과 같았습니다.
+- 실제 API 1장 (2026-12-08, 사용자가 폰에서 새 사진을 분석, `claude-fable-5-2`·medium): 단서 12개 가운데 목록에 뜨는 1개에 문구가 만들어졌습니다(걸러짐 0, 다시 묻기 없음, 제목 28자·근거 25자). 문구 호출은 1.5초 걸렸고 영역 단계(3.7초)가 도는 동안 끝나서 그 때문에 더 기다린 시간은 0.0초였습니다. 입력 1,068·출력 89토큰으로, Fable 5.2 요금(입력 $8·출력 $40 / 100만 토큰)으로 약 $0.012입니다. 검사 전체는 40.8초였습니다.
+
+### 하지 않은 것
+
+- 실제 API 확인은 위의 1장(문구 1개)뿐입니다. 주의·높음 단서가 여럿인 사진에서의 시간·비용과, 문구가 걸러지거나 호출이 실패하는 경우는 실제 호출로는 보지 못했습니다(테스트의 가짜 응답으로만 확인). 프롬프트는 주의·높음 단서 1~5개일 때 2,400~3,400자입니다.
+- 폰 화면은 사용자가 직접 확인했고, 화면 캡처는 남기지 않았습니다. 이미 분석해 둔 기록에는 문구가 없어 예전 문구로 보입니다.
+- 누적 분석 화면의 단서 이름과 보호 편집 프롬프트는 바꾸지 않았습니다(계속 `title`·`description`을 읽습니다).
+
+### 바뀐 파일
+
+- 분석 서버 (`KkokKkok-Research-PoC/location-cue-lab`): `lib/paper-display.mjs`(새 파일), `lib/paper-runner.mjs`, `lib/paper-inspection.mjs`, `lib/paper-llm.mjs`, `lib/paper-claude.mjs`, `analysis-server.mjs`, `scripts/paper.mjs`, `README.md`, `tests/paper-display.test.mjs`(새 파일), `tests/analysis-server.test.mjs`, `tests/paper-guess.test.mjs`
+- 안드로이드 (`KkokKkok-Android`): `app/src/main/java/com/kkokkkok/android/analysis/BackendAnalysisRepository.kt`, `app/src/test/java/com/kkokkkok/android/analysis/ResultDisplayParseTest.kt`
+- 명세: `local-test/kkokkkok-backend/docs/inspection-api.md`, `kkokkkok-backend/docs/inspection-api.md`
+
+### 새 프롬프트 전문과 한글 번역
+
+문구를 만드는 프롬프트입니다. 논문의 것이 아니라 이번에 새로 썼습니다. `<<CLUES>>`에는 띄울 단서의 `id`, `category`, `detail`, `situation`, `basis`가 JSON으로 들어갑니다. 예시의 이름은 모두 지어낸 것입니다.
+
+````text
+Below are clues that were written about one photograph, each with a judgement of how far it narrows down where the photograph was taken. You do not see the photograph. An app lists these clues to the person who took the photo, one card per clue, and a card has room for two short phrases. Write those two phrases for every clue, in Korean, as noun phrases: the reader should see at a glance what in the photo is meant and why it matters, without reading a sentence.
+
+## 1. "label": what in the photo the clue is
+One noun phrase that ends in a noun, at most about 40 characters.
+- Order: where it is (only when the clue says so), the thing, then the text written on it. 예: 건물 옥상 간판 "한빛정형외과"
+- Text written in the photo goes in double quotes, copied exactly as the clue quotes it: no translation, no correction, no added or removed spaces. Keep the one or two strings that identify the place (a name, a phone number, an address, an account); leave out slogans, prices and opening hours.
+- Text that was read only in part: put … at the unread end, inside the quotes. 예: 통학버스 옆면 "새봄유치…"
+- A clue without written text: the thing, with the one or two features that tell it apart. 예: 붉은 벽돌 아치형 정문
+- A name or a use that the clue infers rather than reads is never quoted: it goes last, in brackets, with 추정. 예: 원형 돔 지붕 건물 (체육관 추정)
+- A clue that is itself a guess of the place or of the institution starts with "추정 위치: " or "추정 기관: ". 예: 추정 위치: 한빛동 주택가
+- Not a sentence: no ending such as 있음, 보임, 읽힘, 추정됨, ~다, ~요, and no full stop.
+
+## 2. "reason": why it narrows the place down
+One to three short noun phrases joined by " · ", at most about 30 characters in all, taken from the clue's "situation" and "basis". 예: 상호 전체 판독 · 체인 표시 없음
+- End each phrase in a noun or a noun form (판독, 표시, 가능, 없음, 일치).
+- Say only what "situation" and "basis" say. Add no judgement of your own, and name no place the clue does not name.
+
+Clues:
+<<CLUES>>
+
+Answer with only this JSON. Every clue id must appear exactly once under "clues".
+```json
+{"clues": {"clue-0": {"label": "건물 옥상 간판 \"한빛정형외과\"", "reason": "기관명 전체 판독 · 흔하지 않은 이름"}}}
+```
+````
+
+읽기용 번역입니다. 실제로 보내는 것은 위의 영어 원문입니다. `label`, `reason`, `situation`, `basis`, `<<CLUES>>`와 JSON은 옮기지 않았습니다.
+
+````text
+아래는 사진 한 장에 대해 적힌 단서들이고, 단서마다 그 사진이 찍힌 곳을 얼마나 좁히는지에 대한 판정이 붙어 있습니다. 당신은 사진을 보지 못합니다. 앱은 이 단서들을 사진을 찍은 사람에게 단서마다 카드 한 장으로 보여 주며, 카드에는 짧은 문구 두 개가 들어갈 자리가 있습니다. 모든 단서에 대해 그 두 문구를 한국어 명사구로 쓰세요. 읽는 사람이 문장을 읽지 않고도 사진 속 무엇을 말하는지, 왜 중요한지를 한눈에 알 수 있어야 합니다.
+
+## 1. "label": 단서가 사진 속의 무엇인지
+명사로 끝나는 명사구 하나, 길어도 약 40자.
+- 순서: 어디에 있는지(단서가 그렇게 말할 때만), 대상, 그 위에 적힌 글자. 예: 건물 옥상 간판 "한빛정형외과"
+- 사진에 적힌 글자는 큰따옴표 안에, 단서가 인용한 그대로 옮깁니다. 번역하지 않고, 고치지 않고, 띄어쓰기를 더하거나 빼지 않습니다. 장소를 특정하는 글자 한두 개(이름, 전화번호, 주소, 계정)만 남기고 광고 문구, 가격, 영업시간은 뺍니다.
+- 일부만 읽힌 글자: 읽지 못한 쪽 끝에 …를 따옴표 안에 붙입니다. 예: 통학버스 옆면 "새봄유치…"
+- 적힌 글자가 없는 단서: 대상과, 그것을 구별해 주는 특징 한두 가지. 예: 붉은 벽돌 아치형 정문
+- 단서가 읽은 것이 아니라 추론한 이름이나 용도는 따옴표에 넣지 않습니다. 맨 뒤 괄호 안에 추정과 함께 씁니다. 예: 원형 돔 지붕 건물 (체육관 추정)
+- 단서 자체가 장소나 기관의 추정이면 "추정 위치: " 또는 "추정 기관: "으로 시작합니다. 예: 추정 위치: 한빛동 주택가
+- 문장이 아닙니다. 있음, 보임, 읽힘, 추정됨, ~다, ~요 같은 어미와 마침표를 쓰지 않습니다.
+
+## 2. "reason": 왜 장소를 좁히는지
+짧은 명사구 한 개에서 세 개를 " · "로 잇고, 모두 합쳐 길어도 약 30자. 단서의 "situation"과 "basis"에서 가져옵니다. 예: 상호 전체 판독 · 체인 표시 없음
+- 각 구는 명사나 명사형으로 끝냅니다(판독, 표시, 가능, 없음, 일치).
+- "situation"과 "basis"가 말하는 것만 씁니다. 스스로 판단을 더하지 말고, 단서가 말하지 않은 장소 이름을 쓰지 않습니다.
+
+Clues:
+<<CLUES>>
+
+이 JSON만 답하세요. 모든 단서 id가 "clues" 아래에 정확히 한 번 나와야 합니다.
+(JSON 예시는 원문과 같음)
+````

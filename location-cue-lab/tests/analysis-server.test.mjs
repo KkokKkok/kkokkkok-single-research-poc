@@ -15,7 +15,7 @@ const photo=(background='#e4dccd')=>sharp({create:{width:160,height:120,channels
 function fakeLlm({fail=null}={}){
   const calls=[];
   const llm=async({text,imageBytes})=>{
-    const step=text.includes('You judge how far each clue narrows')?'rules':text.includes('search phrases for an object detector')?'targets':text.includes('pieces of text that were read in this photo')?'hints':text.includes('clues that were written about this photo')?'point':'detector';
+    const step=text.includes('You judge how far each clue narrows')?'rules':text.includes('search phrases for an object detector')?'targets':text.includes('pieces of text that were read in this photo')?'hints':text.includes('clues that were written about this photo')?'point':text.includes('one card per clue')?'display':'detector';
     calls.push(step);
     assert.equal(Boolean(imageBytes),['detector','hints','point'].includes(step));
     const answer=step===fail?'no answer':{
@@ -23,6 +23,7 @@ function fakeLlm({fail=null}={}){
       rules:`${fence}json\n${JSON.stringify({clues:{'clue-0':{class:'identifier',situation:'흔한 이름의 상호',basis:'같은 이름이 많을 수 있음',unit:'few'},'clue-1':{class:'structure',situation:'특징적인 문',basis:'비슷한 문이 있을 수 있음',unit:'few'}},combinations:[{type:'A1',clueIds:['clue-0','clue-1'],unit:'point',reason:'상호와 문이 함께 보임'}]})}\n${fence}`,
       targets:`${fence}json\n{"clue-0": ["sign"], "clue-1": ["red gate"]}\n${fence}`,
       hints:`${fence}json\n{}\n${fence}`,point:`${fence}json\n{}\n${fence}`,
+      display:`${fence}json\n${JSON.stringify({clues:{'clue-0':{label:'간판 "CAFE ONE"',reason:'같은 이름 다수 가능'},'clue-1':{label:'붉은 문',reason:'비슷한 문 존재 가능'}}})}\n${fence}`,
     }[step];
     return {text:answer,raw:{responseId:`r-${calls.length}`,usage:null}};
   };
@@ -35,7 +36,7 @@ const tools={
 };
 async function withApp(options,body){
   const directory=mkdtempSync(resolve(tmpdir(),'analysis-server-test-'));
-  const app=createAnalysisApp({directory,apiKey:KEY,stages,tools,requireConfiguration:false,masks:true,allowedHosts:[],...options});
+  const app=createAnalysisApp({directory,apiKey:KEY,stages,tools,requireConfiguration:false,masks:true,display:false,allowedHosts:[],...options});
   await new Promise(done=>app.server.listen(0,'127.0.0.1',done));
   const base=`http://127.0.0.1:${app.server.address().port}`;
   const send=(bytes,key,headers={})=>{const form=new FormData();form.append('photo',new Blob([bytes],{type:'image/jpeg'}),'photo.jpg');form.append('locationRole','capture');
@@ -189,5 +190,39 @@ test('a cancelled inspection stops: the running tool is ended, nothing more is c
     assert.equal((await cancel(first)).status,200);
     assert.equal((await cancel(randomUUID())).status,404);
     assert.equal((await fetch(`${base}/api/inspections/${first}/cancel`,{headers:{'X-Analysis-Api-Key':KEY}})).status,405);
+  });
+});
+
+test('the card wording is asked for beside the region steps and is in the completed inspection',async()=>{
+  const llm=fakeLlm(),entries=[];
+  await withApp({llm,display:true,log:entry=>entries.push(entry)},async({send,settled,app})=>{
+    const key=randomUUID();await send(await photo(),key);
+    const done=await settled(key);
+    assert.equal(done.status,'completed');
+    // Asked right after the judgement, before the region step's own model call; no photo is sent with it.
+    assert.deepEqual(llm.calls,['detector','rules','display','targets']);
+    assert.deepEqual(done.riskFactors.map(factor=>factor.display),[{title:'간판 "CAFE ONE"',reason:'같은 이름 다수 가능'},{title:'붉은 문',reason:'비슷한 문 존재 가능'}]);
+    // The strings the backend reads for edits and the cumulative analysis are the ones from before.
+    assert.deepEqual([done.riskFactors[0].title,done.riskFactors[0].description,done.riskFactors[0].modelReason],['흔한 이름의 상호','Sign reads "CAFE ONE"','같은 이름이 많을 수 있음']);
+    const run=app.store.getRun(key);
+    assert.deepEqual([typeof run.service.seconds.display,typeof run.service.seconds.displayAlongside,run.display.rulesCreatedAt],['number','number',run.rules.createdAt]);
+    assert.deepEqual(run.modelCalls.map(call=>call.stage).filter(stage=>stage==='display'),['display']);
+    for(let i=0;i<100&&!entries.some(entry=>entry.state);i++)await new Promise(done=>setTimeout(done,10));
+    // The call is in no step's parts: the region step still counts one model call of its own.
+    assert.equal(entries.find(entry=>entry.step==='regions').parts.model.calls,1);
+    assert.equal(entries.find(entry=>entry.step==='display').parts,undefined);
+    assert.deepEqual(entries.find(entry=>entry.state).errors,[]);
+  });
+  // An answer that cannot be used: the inspection completes with the old wording, and the log says so.
+  const failing=fakeLlm({fail:'display'}),failures=[];
+  await withApp({llm:failing,display:true,log:entry=>failures.push(entry)},async({send,settled})=>{
+    const key=randomUUID();await send(await photo(),key);
+    const done=await settled(key);
+    assert.equal(done.status,'completed');
+    assert.deepEqual(done.riskFactors.map(factor=>[factor.display,factor.modelRisk,factor.bbox!==null]),[[null,'medium',true],[null,'medium',true]]);
+    assert.deepEqual(done.pipelineStages,{visualObservation:'completed',ocr:'completed',objectDetection:'completed'});
+    for(let i=0;i<100&&!failures.some(entry=>entry.state);i++)await new Promise(done=>setTimeout(done,10));
+    assert.deepEqual(failures.find(entry=>entry.state).errors,['display:DISPLAY_ANSWER_INVALID']);
+    assert.deepEqual(failing.calls.filter(step=>step==='display').length,2);
   });
 });

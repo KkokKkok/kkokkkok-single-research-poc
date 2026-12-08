@@ -11,6 +11,7 @@
 //   node scripts/paper.mjs recheck (--all | <runId> ...) [--force]   (quoted text OCR did not link: read again where the model says it is, else the model's box; `regions` runs this too)
 //   node scripts/paper.mjs masks (--all | <runId> ...) [--force]   (Segment Anything: the shape inside each detector box; after `regions`)
 //   node scripts/paper.mjs rules (--all | <runId> ...) [--force]   (the owner's rule sheet: unit and risk per clue, and combinations; before `regions` if boxes should follow it)
+//   node scripts/paper.mjs display (--all | <runId> ...) [--force]   (the app's card wording: a noun phrase and one line of reason per medium or high clue; after `rules`)
 //   node scripts/paper.mjs evidence (--all | <runId> ...) [--force]   (clues as fixed-form evidence records with a key that is the same in another photo; after `regions`)
 //   node scripts/paper.mjs evidence --place <name> <runId> <runId> ... [--check]   (photos of one place, in order: each evidence gets placeClueId, and seenBefore when an earlier photo showed it; --check: medium and high clues without text are compared in the two photos by a model)
 //   node scripts/paper.mjs evidence --group <runId> <runId> ...   (photos of one place: their evidence with each clue counted once)
@@ -33,7 +34,8 @@ import { prepareImage,realAdapters } from '../lib/adapters.mjs';
 import { PaperStore } from '../lib/paper-store.mjs';
 import { researchProvider } from '../lib/paper-claude.mjs';
 import { handoffBrief,pendingHandoffs,HANDOFF_PENDING } from '../lib/paper-handoff.mjs';
-import { extractAndClassify,classifyRun,mineTaxonomy,linkRunRegions,recheckRunText,relinkRunUnreadQuotes,pointRunClues,judgeRunRules,normalizeRunEvidence,assignRunClues,locateRun,scoreRun,searchPlacesRun,matchRunGuessClues,soloRunGuessClues } from '../lib/paper-runner.mjs';
+import { extractAndClassify,classifyRun,mineTaxonomy,linkRunRegions,recheckRunText,relinkRunUnreadQuotes,pointRunClues,judgeRunRules,describeRunClues,displayTargets,normalizeRunEvidence,assignRunClues,locateRun,scoreRun,searchPlacesRun,matchRunGuessClues,soloRunGuessClues } from '../lib/paper-runner.mjs';
+import { currentDisplay } from '../lib/paper-display.mjs';
 import { linkingTierFor,guessCombination } from '../lib/paper-rules.mjs';
 import { needsGuessMatch,guessVerdict } from '../lib/paper-guess.mjs';
 import { displayRegions } from '../lib/paper-preview.mjs';
@@ -58,7 +60,7 @@ for(let i=0;i<rest.length;i++){
   else if(arg.startsWith('--'))flags[arg.slice(2)]=true;
   else positional.push(arg);
 }
-const usage=()=>{console.error(readFileSync(new URL(import.meta.url),'utf8').split('\n').slice(1,26).map(line=>line.replace(/^\/\/ ?/,'')).join('\n'));process.exit(1);};
+const usage=()=>{console.error(readFileSync(new URL(import.meta.url),'utf8').split('\n').slice(1,27).map(line=>line.replace(/^\/\/ ?/,'')).join('\n'));process.exit(1);};
 const store=new PaperStore(dataDir);
 const handoff=typeof flags.handoff==='string'&&flags.handoff.trim()?flags.handoff.trim():null;
 if('handoff' in flags&&!handoff)usage();
@@ -192,6 +194,25 @@ if(command==='settings'){
     const failed=run.errors.length>before,risks=run.clues.map(clue=>clue.rule?.risk);
     console.log(JSON.stringify({runId:run.id,status:run.pending?'pending':failed?'failed':'judged',clues:run.clues.length,high:risks.filter(risk=>risk==='high').length,medium:risks.filter(risk=>risk==='medium').length,low:risks.filter(risk=>risk==='low').length,
       combinations:run.rules?.combinations.map(combo=>({type:combo.type,clueIds:combo.clueIds,risk:combo.risk}))??null,rejectedCombinations:run.rules?.rejectedCombinations.length??null,errors:run.errors.slice(before)}));
+    hintOnModelErrors(run.errors.slice(before));
+    if(run.pending){showPending(run.pending);process.exitCode=3;}
+    else if(failed)process.exitCode=2;
+  }
+}else if(command==='display'){
+  // Not a paper step: the app's card wording of the medium and high clues (paper-display.mjs). A
+  // text-only model call per record that has such a clue. Counts only are printed.
+  const stage=provider.stage('display');
+  requireModel(stage);
+  const runs=flags.all?store.listRuns():positional.map(id=>store.getRun(id));
+  if(!runs.length||runs.some(run=>!run))usage();
+  showStage('display',stage);
+  for(const source of runs){
+    if(!['extracted','classified'].includes(source.status)||!source.rules||(currentDisplay(source)&&!flags.force))continue;
+    const before=source.errors.length;
+    const run=await describeRunClues({store,run:source,stage,llm,force:Boolean(flags.force)});
+    const failed=run.errors.length>before,words=run.pending||failed?null:currentDisplay(run);
+    console.log(JSON.stringify({runId:run.id,status:run.pending?'pending':failed?'failed':'worded',listed:displayTargets(run).length,worded:words?Object.keys(words.clues).length:null,
+      rejected:words?.rejected?.map(entry=>entry.code)??null,flagged:words?.flagged?.length??null,attempts:words?.attempts??null,errors:run.errors.slice(before)}));
     hintOnModelErrors(run.errors.slice(before));
     if(run.pending){showPending(run.pending);process.exitCode=3;}
     else if(failed)process.exitCode=2;

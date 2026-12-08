@@ -7,7 +7,8 @@ import { extractClues,classifyClues,clueText,mineCategories,predictLocation,entr
 import { linkRegions,quotedStrings,relinkUnreadQuotes } from './paper-regions.mjs';
 import { recheckClues,RECHECK_SOURCES } from './paper-text-recheck.mjs';
 import { scoreAddresses,scorePlaceSearch } from './paper-score.mjs';
-import { judgeClues,ruleOf,guessSoloTargets,guessCombination } from './paper-rules.mjs';
+import { judgeClues,ruleOf,ruleFor,guessSoloTargets,guessCombination } from './paper-rules.mjs';
+import { describeClues,currentDisplay,DISPLAY_VERSION } from './paper-display.mjs';
 import { pointClues,POINT_SOURCE } from './paper-point.mjs';
 import { normalizeClues,assignClues,pendingChecks,checkPrompt,parseCheckAnswer } from './paper-evidence.mjs';
 import { matchGuessClues,needsGuessMatch,testGuessSolo,guessSoloResult } from './paper-guess.mjs';
@@ -165,6 +166,41 @@ export async function judgeRunRules({store,run,stage,llm,force=false}){
     else run.errors.push(errorEntry('rules',error));
   }
   return store.saveRun(run);
+}
+// Card wording (paper-display.mjs; not a paper step): each clue the app lists gets a noun phrase for
+// what it is and one line of reason. The app lists the clues the sheet reads as medium or high, so
+// only those are worded, with the judgement that put them there. Text only; needs the judgement.
+export const displayTargets=run=>{
+  const judge=ruleFor(run);
+  return (run.clues||[]).flatMap(clue=>{const rule=judge(clue);return rule.judged&&rule.risk!=='low'?[{id:clue.id,category:clue.category,detail:clue.detail,situation:rule.situation,basis:rule.basis}]:[];});
+};
+// In two halves, because the analysis server asks while its region steps run, and those steps save
+// the record: wordRunClues asks and touches neither the record nor the store (what it needs of the
+// record is read before its first wait); applyRunDisplay puts the outcome on the record. A record
+// without a listed clue gets an empty wording and no call. A failure is one more entry in the errors
+// and leaves the app the old wording; wordRunClues itself never rejects, so a caller that has not
+// collected it yet is not brought down by it.
+export async function wordRunClues({run,stage,llm}){
+  const calls=[];
+  try{
+    const targets=displayTargets(run),rulesCreatedAt=run.rules?.createdAt??null;
+    if(!targets.length)return {calls,display:{version:DISPLAY_VERSION,createdAt:new Date().toISOString(),rulesCreatedAt,skipped:'no_listed_clue',clues:{}}};
+    const result=await describeClues({clues:targets,model:stage.model,reasoningEffort:stage.reasoningEffort,llm,onCall:call=>calls.push(call)});
+    return {calls,display:{...result.summary,stage,rulesCreatedAt,clues:result.display}};
+  }catch(error){return {calls,error};}
+}
+export function applyRunDisplay({store,run,outcome}){
+  delete run.pending;
+  outcome.calls.forEach(recorder(store,run));
+  if(isPending(outcome.error))run.pending={stage:'display',...outcome.error.handoff};
+  else if(outcome.error)run.errors.push(errorEntry('display',outcome.error));
+  else{run.display=outcome.display;run.errors=run.errors.filter(entry=>entry.stage!=='display');}
+  return store.saveRun(run);
+}
+// The two halves in one go. A record whose wording fits its present judgement is left alone unless force.
+export async function describeRunClues({store,run,stage,llm,force=false}){
+  if(!['extracted','classified'].includes(run.status)||!run.rules||(currentDisplay(run)&&!force))return run;
+  return applyRunDisplay({store,run,outcome:await wordRunClues({run,stage,llm})});
 }
 // Evidence normalization (paper-evidence.mjs; not a paper step): the clues rewritten as records of a
 // fixed form with a key that is the same in another photo of the place. Reads the clue text and the
