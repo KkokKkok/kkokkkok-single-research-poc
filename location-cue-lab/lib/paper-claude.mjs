@@ -12,7 +12,7 @@
 // (`fallbacks: "default"`); the record shows which model answered (responseModel).
 import { dependency } from './config.mjs';
 import { sha } from './adapters.mjs';
-import { paperLlm,paperStages,regionStage,ruleStage,evidenceStage,locatorStage } from './paper-llm.mjs';
+import { paperLlm,paperStages,regionStage,ruleStage,evidenceStage,displayStage,locatorStage } from './paper-llm.mjs';
 import { handoffLlm } from './paper-handoff.mjs';
 import { DETECTOR_PROMPT } from './paper-prompts.mjs';
 
@@ -52,7 +52,7 @@ export function claudeSettings(env=process.env){
 export function claudeStages(env=process.env){
   const {model,effort}=claudeSettings(env),base={OPENAI_MODEL:model};
   const mark=stage=>({...stage,reasoningEffort:effort,maxOutputTokens:CLAUDE_MAX_TOKENS,transport:CLAUDE_TRANSPORT,...(stage.paperModel?{matchesPaper:false}:{})});
-  return {detectorPrompt:CLAUDE_DETECTOR_PROMPT,paper:Object.fromEntries(Object.entries(paperStages(base)).map(([name,stage])=>[name,mark(stage)])),rules:mark(ruleStage(base)),regions:mark(regionStage(base))};
+  return {detectorPrompt:CLAUDE_DETECTOR_PROMPT,paper:Object.fromEntries(Object.entries(paperStages(base)).map(([name,stage])=>[name,mark(stage)])),rules:mark(ruleStage(base)),regions:mark(regionStage(base)),display:mark(displayStage(base))};
 }
 
 // One user message: the image (when there is one), then the prompt.
@@ -101,8 +101,8 @@ export function claudeLlm({env=process.env,client=null}={}){
 //   claude    the default: the Claude API, with the same model and effort as the analysis server
 //   openai    PAPER_LLM=openai: the earlier path (OPENAI_API_KEY, OPENAI_MODEL, PAPER_*_MODEL)
 // Returns {name, llm, stages, stage(name), detectorPrompt, configured(stage), hint}. stages is the
-// paperStages() shape; stage('regions'|'rules'|'evidence'|'locator') the others.
-const OTHER_STAGES={regions:regionStage,rules:ruleStage,evidence:evidenceStage,locator:locatorStage};
+// paperStages() shape; stage('regions'|'rules'|'evidence'|'display'|'locator') the others.
+const OTHER_STAGES={regions:regionStage,rules:ruleStage,evidence:evidenceStage,display:displayStage,locator:locatorStage};
 export function researchProvider(env=process.env,{handoff=null,handoffDirectory=null}={}){
   const pick=(env.PAPER_LLM||'claude').trim().toLowerCase();
   if(handoff)return {name:'handoff',llm:handoffLlm(handoffDirectory),stages:paperStages(env,{handoffModel:handoff}),stage:name=>OTHER_STAGES[name](env,{handoffModel:handoff}),detectorPrompt:null,configured:()=>true,hint:''};

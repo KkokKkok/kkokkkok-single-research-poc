@@ -10,6 +10,8 @@
 // One photo goes through: Detector clues -> rule sheet (unit and risk per clue, combinations) ->
 // regions (PaddleOCR, Grounding DINO, text recheck, pointing) -> masks. Clues are not classified
 // into the mined taxonomy: the rule sheet decides the risk, and that saves a model call.
+// Beside the region steps: the card wording of the clues the app lists (a noun phrase and one line of
+// reason per medium or high clue, one text call; in the response as riskFactors[].display).
 // Records live under <data>/service/paper, apart from the research records under <data>/paper.
 // The model is Claude through the Anthropic API (lib/paper-claude.mjs): ANTHROPIC_API_KEY,
 // ANALYSIS_MODEL (default claude-fable-5-2), ANALYSIS_EFFORT (default medium).
@@ -20,6 +22,8 @@
 //   ANALYSIS_API_HOSTS      further Host headers to accept, comma-separated (loopback always is)
 //   ANALYSIS_DATA_DIR       default <CUE_DATA_DIR or private-data>/service
 //   ANALYSIS_INCLUDE_MASKS  'false' leaves the masks out of responses and skips Segment Anything
+//   ANALYSIS_DISPLAY        'false' skips the card wording (riskFactors[].display is then null and the
+//                           app shows the rule sheet's row and the clue's sentences, as before 2026-12-08)
 import http from 'node:http';
 import { resolve } from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
@@ -27,8 +31,9 @@ import { fileURLToPath } from 'node:url';
 import { dataDir } from './lib/config.mjs';
 import { prepareImage,realAdapters,sha } from './lib/adapters.mjs';
 import { PaperStore } from './lib/paper-store.mjs';
-import { paperLlm,paperStages,regionStage,ruleStage } from './lib/paper-llm.mjs';
-import { extractImage,linkRunRegions,recheckRunText,relinkRunUnreadQuotes,pointRunClues,judgeRunRules } from './lib/paper-runner.mjs';
+import { paperLlm,paperStages,regionStage,ruleStage,displayStage } from './lib/paper-llm.mjs';
+import { extractImage,linkRunRegions,recheckRunText,relinkRunUnreadQuotes,pointRunClues,judgeRunRules,wordRunClues,applyRunDisplay } from './lib/paper-runner.mjs';
+import { currentDisplay } from './lib/paper-display.mjs';
 import { linkingTierFor } from './lib/paper-rules.mjs';
 import { TIERED_POLICY,tierForLinking } from './lib/paper-risk-tiers.mjs';
 import { maskRunRegions } from './lib/paper-masks.mjs';
@@ -42,7 +47,7 @@ const MAX_IMAGE_BYTES=10*1024*1024,MAX_WAITING=20;
 // can be told to be unconfigured before a request is made.
 export function modelProvider(env=process.env){
   const name=(env.ANALYSIS_LLM||'claude').trim().toLowerCase();
-  if(name==='openai')return {name,llm:paperLlm,stages:()=>({paper:paperStages(env),rules:ruleStage(env),regions:regionStage(env)}),configured:()=>Boolean(env.OPENAI_API_KEY&&(env.OPENAI_MODEL||'').trim())};
+  if(name==='openai')return {name,llm:paperLlm,stages:()=>({paper:paperStages(env),rules:ruleStage(env),regions:regionStage(env),display:displayStage(env)}),configured:()=>Boolean(env.OPENAI_API_KEY&&(env.OPENAI_MODEL||'').trim())};
   if(name!=='claude')throw new Error('INVALID_ANALYSIS_LLM');
   return {name,llm:claudeLlm({env}),stages:()=>claudeStages(env),configured:()=>true};
 }
@@ -58,7 +63,7 @@ const elapsed=service=>{const at=value=>Date.parse(value??''),seconds=(from,to)=
 // cancelled: asked before every model and tool call and between steps. Once it says yes, nothing more
 // is started and the record ends as failed with service:CANCELLED; what the steps had saved is kept.
 const STOPPED=Symbol('cancelled');
-export async function analyzeRun({store,id,stages,llm,tools,masks=true,onStep=()=>{},cancelled=()=>false}){
+export async function analyzeRun({store,id,stages,llm,tools,masks=true,display=false,onStep=()=>{},cancelled=()=>false}){
   let run=store.getRun(id);
   if(!run)return null;
   const finish=state=>{run.service={...run.service,state,finishedAt:new Date().toISOString()};return store.saveRun(run);};
@@ -75,6 +80,7 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,onStep=()
   let spent={};
   const clock=(part,call)=>call&&(async(...args)=>{if(cancelled())throw STOPPED;const started=Date.now();try{return await call(...args);}finally{const now=spent[part]??={calls:0,ms:0};now.calls++;now.ms+=Date.now()-started;}});
   const tenths=ms=>Math.round(ms/100)/10;
+  const alongside=llm;
   llm=clock('model',llm);tools={...tools,ocr:clock('ocr',tools.ocr),detect:clock('detect',tools.detect),segment:clock('segment',tools.segment)};
   const timed=async(name,step)=>{if(cancelled())throw STOPPED;spent={};const started=Date.now();const result=await step();if(cancelled())throw STOPPED;run=result??run;run.service={...run.service,seconds:{...run.service?.seconds,[name]:tenths(Date.now()-started)}};store.saveRun(run);onStep(name,run,Object.fromEntries(Object.entries(spent).map(([part,now])=>[part,{calls:now.calls,seconds:tenths(now.ms)}])));};
   if(run.status==='queued')await timed('extraction',()=>extractImage({store,prepared:{bytes:store.image(id),image:run.image},stages:stages.paper,llm,run,detectorPrompt:stages.detectorPrompt??null}));
@@ -82,6 +88,14 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,onStep=()
   if(!run.clues.length)return finish('completed');
   if(!run.rules)await timed('rules',()=>judgeRunRules({store,run,stage:stages.rules,llm}));
   if(!run.rules)return finish('failed');
+  // The card wording needs only the judgement, so it is asked for now and collected after the masks:
+  // it runs while the regions are looked for (2026-12-08). Its call is in no step's parts:
+  // `displayAlongside` is how long it took, and the `display` step is what was left to wait for.
+  let wording=null;
+  if(display&&!currentDisplay(run)){
+    const began=Date.now();
+    wording={seconds:null,outcome:wordRunClues({run,stage:stages.display??stages.rules,llm:async request=>{if(cancelled())throw STOPPED;return alongside(request);}}).finally(()=>{wording.seconds=tenths(Date.now()-began);})};
+  }
   const before=run.errors.length,ok=()=>run.errors.length===before;
   const ruleTier=linkingTierFor(run),tierOf=clue=>ruleTier(clue)??tierForLinking(clue);
   if(!run.regions)await timed('regions',()=>linkRunRegions({store,run,stage:stages.regions,llm,ocr:tools.ocr,detect:tools.detect,policy:TIERED_POLICY,tierOf}));
@@ -94,12 +108,18 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,onStep=()
   if(run.regions&&ok())await timed('unreadQuotes',()=>relinkRunUnreadQuotes({store,run,detect:tools.detect,policy:TIERED_POLICY,tierOf}));
   if(run.regions&&ok())await timed('pointing',()=>pointRunClues({store,run,stage:stages.regions,llm}));
   if(run.regions&&masks&&tools.segment)await timed('masks',()=>maskRunRegions({store,run,segment:tools.segment}));
+  // A wording that failed is one more entry in the errors: the inspection completes and the app shows
+  // the old wording.
+  if(wording){
+    await timed('display',async()=>{const outcome=await wording.outcome;return applyRunDisplay({store,run,outcome});});
+    run.service={...run.service,seconds:{...run.service.seconds,displayAlongside:wording.seconds}};
+  }
   return finish('completed');
   }
 }
 
 export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_DIR||resolve(dataDir,'service')),apiKey=(process.env.ANALYSIS_API_KEY||'').trim(),
-  provider=modelProvider(),llm=provider.llm,tools=realAdapters,stages=provider.stages,prepare=prepareImage,masks=process.env.ANALYSIS_INCLUDE_MASKS!=='false',
+  provider=modelProvider(),llm=provider.llm,tools=realAdapters,stages=provider.stages,prepare=prepareImage,masks=process.env.ANALYSIS_INCLUDE_MASKS!=='false',display=process.env.ANALYSIS_DISPLAY!=='false',
   requireConfiguration=true,allowedHosts=(process.env.ANALYSIS_API_HOSTS||'').split(',').map(value=>value.trim().toLowerCase()).filter(Boolean),log=()=>{}}={}){
   const store=new PaperStore(directory),waiting=[],deleted=new Set(),cancelled=new Set();
   // The record being analyzed stops: no further call is started, and a tool process that is running
@@ -115,7 +135,7 @@ export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_D
       while(!closing&&waiting.length){
         const id=waiting.shift();
         try{
-          const run=await analyzeRun({store,id,stages:stages(),llm,tools,masks,cancelled:()=>cancelled.has(id),onStep:(name,now,parts)=>log({inspectionId:id,step:name,seconds:now.service.seconds[name],...(Object.keys(parts).length?{parts}:{})})});
+          const run=await analyzeRun({store,id,stages:stages(),llm,tools,masks,display,cancelled:()=>cancelled.has(id),onStep:(name,now,parts)=>log({inspectionId:id,step:name,seconds:now.service.seconds[name],...(Object.keys(parts).length?{parts}:{})})});
           if(run)log({inspectionId:id,state:run.service.state,clues:run.clues.length,errors:run.errors.map(entry=>`${entry.stage}:${entry.code}`),...elapsed(run.service)});
         }catch{
           // A step threw instead of recording its error. Only the fact is kept: no provider text.

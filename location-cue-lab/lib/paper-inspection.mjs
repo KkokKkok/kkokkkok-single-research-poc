@@ -12,6 +12,9 @@
 //   android  riskSummary (required when completed; score null or 0..100)
 //            riskFactors[]: id, type (-> icon: text | building | object | metadata), title (shown
 //            unless equal to type), description, detail, modelReason, modelRisk, bbox, coordinateSpace
+//            since 2026-12-08: display {title, reason}, shown in place of title, description and
+//            modelReason when present (the backend's edit prompt and cumulative analysis keep reading
+//            title and description, so those are unchanged)
 //            visualObservations[]: listed as further clues without a risk; one sharing an id with a
 //            factor only lends it a bbox
 //            pipelineStages.ocr / .objectDetection: failed or unavailable marks the result partial
@@ -19,6 +22,7 @@
 // and mask, combinations): both pass unknown fields through, so they can be taken up later.
 import { ruleFor,withRaisedNote,allCombinations,RULE_CLASSES,RULE_UNITS,RULE_VERSION } from './paper-rules.mjs';
 import { trustedRegions,hasQuotedText } from './paper-risk.mjs';
+import { currentDisplay } from './paper-display.mjs';
 
 export const INSPECTION_VERSION='paper-inspection-v1';
 export const COORDINATE_SPACE='analysis-normalized';
@@ -59,13 +63,17 @@ const stageStatus=(run,status,stage,done)=>done?'completed':run.errors?.some(ent
 // masks: false leaves the run-length masks out (they are most of the response's size).
 export function toInspection(run,{status=inspectionStatus(run),masks=true}={}){
   const judged=Boolean(run.rules);
-  const judge=ruleFor(run);
+  const judge=ruleFor(run),worded=currentDisplay(run)?.clues??{};
   const riskFactors=(run.clues||[]).map(clue=>{
-    const rule=judge(clue),region=mainRegion(clue),type=factorType(clue);
+    const rule=judge(clue),region=mainRegion(clue),type=factorType(clue),words=worded[clue.id];
     return {
       id:clue.id,type,
       title:(judged&&rule.situation)||RULE_CLASSES[rule.class]||clue.taxonomy?.name||clue.category||type,
       description:withRaisedNote(clue.detail,rule),detail:null,
+      // The card wording (paper-display.mjs): what the clue is as a noun phrase, and one line of reason.
+      // Null for a clue the app does not list (low), and when the wording step did not run or left the
+      // clue out; the app then shows title, description and modelReason.
+      display:words?{title:words.label,reason:withRaisedNote(words.reason,rule)}:null,
       text:clue.textTargets?.[0]??null,
       bbox:region?.bbox??null,coordinateSpace:COORDINATE_SPACE,
       sources:[...new Set(trustedRegions(clue).map(item=>item.source))],

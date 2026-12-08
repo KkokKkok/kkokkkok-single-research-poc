@@ -47,6 +47,11 @@ export function evidenceStage(env=process.env,{handoffModel=null}={}){
   const model=handoffModel||(env.PAPER_EVIDENCE_MODEL||'').trim()||(env.OPENAI_MODEL||'').trim()||null;
   return {model,reasoningEffort:null,maxOutputTokens:handoffModel?null:PAPER_MAX_OUTPUT_TOKENS,transport:handoffModel?'handoff':'openai-responses',paperModel:null,matchesPaper:null};
 }
+// The card wording (paper-display.mjs), not from the paper: PAPER_DISPLAY_MODEL, else OPENAI_MODEL.
+export function displayStage(env=process.env,{handoffModel=null}={}){
+  const model=handoffModel||(env.PAPER_DISPLAY_MODEL||'').trim()||(env.OPENAI_MODEL||'').trim()||null;
+  return {model,reasoningEffort:null,maxOutputTokens:handoffModel?null:PAPER_MAX_OUTPUT_TOKENS,transport:handoffModel?'handoff':'openai-responses',paperModel:null,matchesPaper:null};
+}
 // Evaluation only: the model asked where a photo was taken (the paper's CoT experiment). The paper
 // mined the clue lists of these three; experiment.py gives o3 reasoning_effort "medium".
 export const LOCATOR_REFERENCE=[
