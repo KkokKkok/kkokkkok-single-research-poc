@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync,rmSync,readdirSync,readFileSync } from 'node:fs';
+import { mkdtempSync,rmSync,readdirSync,readFileSync,existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { sharp } from '../lib/config.mjs';
 import { createAnalysisApp } from '../analysis-server.mjs';
+import { parseFeatures } from '../lib/adapters.mjs';
 import { paperStages,regionStage,ruleStage } from '../lib/paper-llm.mjs';
 
 const fence='```',KEY='test-key';
@@ -301,4 +302,68 @@ test('without a position the name keeps the sheet reading, and a position that c
     await settled(key);
     assert.equal(app.store.getRun(key).nameSearch,undefined);
   });
+});
+
+// The OCR's own reading goes to the same map, beside the model steps (paper-ocr-names.mjs).
+test('the OCR lines are typed into the map once the photo is read; the record keeps counts, and it can be turned off',async()=>{
+  const entries=[],asked=[];
+  const search=async query=>{asked.push(query);return query==='CAFE ONE'?{status:'resolved',total:1,places:[{title:'x',category:'',latitude:10.0036,longitude:20}]}:{status:'no_result',total:0,places:[]};};
+  await withApp({llm:fakeLlm(),names:{search,radiusM:1000},log:entry=>entries.push(entry)},async({send,settled,app})=>{
+    const key=randomUUID();
+    await send(await photo(),key,{}, {latitude:'10.0000000',longitude:'20.0000000'});
+    await settled(key);
+    // The name search and the OCR search both type the sign's text: the map is asked once.
+    assert.deepEqual(asked,['CAFE ONE']);
+    const kept=app.store.getRun(key).ocrSearch;
+    assert.equal(kept.status,'done');assert.deepEqual(kept.texts,[{kind:'line',lineIds:['ocr-0'],found:true,count:1,atLeast:false}]);
+    assert.ok(!/CAFE|latitude|10\.00/.test(JSON.stringify(kept)));
+    for(let i=0;i<100&&!entries.some(entry=>entry.state);i++)await new Promise(done=>setTimeout(done,10));
+    assert.deepEqual(entries.find(entry=>entry.step==='ocrSearch').ocrSearch,{status:'done',typed:1,found:1,unlinked:0,clues:1,searches:1});
+  });
+  await withApp({llm:fakeLlm(),names:{search,radiusM:1000},ocrSearch:false},async({send,settled,app})=>{
+    const key=randomUUID();
+    await send(await photo('#202020'),key,{}, {latitude:'10.0',longitude:'20.0'});
+    await settled(key);
+    assert.equal(app.store.getRun(key).ocrSearch,undefined);
+  });
+});
+
+test('the photo keypoints are kept beside the photo while it is analysed, deleted with it, and never stop the analysis',async()=>{
+  const floats=values=>Buffer.from(new Float32Array(values).buffer);
+  const answer={version:'fixture-v1',model:'fixture',width:160,height:120,count:2,dim:3,keypoints:floats([1,2,3,4]).toString('base64'),descriptors:floats([1,0,0,0,1,0]).toString('base64')};
+  let asked=0;
+  const features=async bytes=>{asked++;assert.ok(bytes.length>0);return parseFeatures(answer);};
+  await withApp({llm:fakeLlm(),tools:{...tools,features},photoFeatures:true},async({send,settled,app,base})=>{
+    const key=randomUUID();
+    await send(await photo(),key);
+    const done=await settled(key);
+    assert.equal(done.status,'completed');assert.equal(asked,1);
+    // The inspection the backend reads says nothing about them; the record says they are there.
+    assert.ok(!JSON.stringify(done).includes('eatures'));
+    const run=app.store.getRun(key);
+    assert.deepEqual({...run.photoFeatures,createdAt:null},{status:'done',version:'fixture-v1',model:'fixture',width:160,height:120,count:2,dim:3,createdAt:null});
+    assert.equal(typeof run.service.seconds.featuresAlongside,'number');
+    const file=readFileSync(app.store.featuresPath(key)),end=file.indexOf(10);
+    assert.deepEqual(JSON.parse(file.subarray(0,end).toString('utf8')),app.store.featuresHeader(key));
+    assert.equal(file.length-end-1,2*2*4+2*3*4);
+    assert.deepEqual([...new Float32Array(new Uint8Array(file.subarray(end+1,end+17)).buffer)],[1,2,3,4]);
+    assert.equal((await fetch(`${base}/api/inspections/${key}`,{method:'DELETE',headers:{'X-Analysis-Api-Key':KEY}})).status,204);
+    assert.equal(existsSync(app.store.featuresPath(key)),false);
+  });
+  // A tool that fails: the inspection completes and the record says the keypoints are missing.
+  await withApp({llm:fakeLlm(),tools:{...tools,features:async()=>{throw new Error('FEATURES_FAILED');}},photoFeatures:true},async({send,settled,app})=>{
+    const key=randomUUID();
+    await send(await photo('#303030'),key);
+    assert.equal((await settled(key)).status,'completed');
+    assert.equal(app.store.getRun(key).photoFeatures.status,'failed');
+    assert.equal(existsSync(app.store.featuresPath(key)),false);
+  });
+  // Off (the default without FEATURES_PYTHON / FEATURES_URL): the tool is not called.
+  await withApp({llm:fakeLlm(),tools:{...tools,features},photoFeatures:false},async({send,settled,app})=>{
+    const key=randomUUID();asked=0;
+    await send(await photo('#404040'),key);
+    await settled(key);
+    assert.equal(asked,0);assert.equal(app.store.getRun(key).photoFeatures,undefined);
+  });
+  assert.throws(()=>parseFeatures({...answer,count:3}),/FEATURES_INVALID/);
 });

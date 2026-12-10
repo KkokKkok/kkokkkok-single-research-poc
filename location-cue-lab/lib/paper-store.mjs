@@ -2,6 +2,7 @@
 // its records are untouched. Layout under <dataDir>/paper:
 //   runs/<id>.json        one image's extraction (and classification) record
 //   images/<id>.jpg       the normalized analysis image
+//   features/<id>.bin     keypoints of that image for comparing photos (saveFeatures), deleted with it
 //   taxonomy/<id>.json    numbered category sets built by ClueMiner
 //   clueminer/<runName>/  per-step logs and the resume checkpoint of one mining run
 import { mkdirSync,writeFileSync,readFileSync,readdirSync,renameSync,existsSync,rmSync } from 'node:fs';
@@ -16,7 +17,7 @@ const safeName=name=>String(name).replace(/[<>:"/\\|?*\s]/g,'_');
 export class PaperStore {
   constructor(dataDirectory){
     this.directory=resolve(dataDirectory,'paper');
-    for(const part of ['runs','images','taxonomy','clueminer'])mkdirSync(resolve(this.directory,part),{recursive:true});
+    for(const part of ['runs','images','features','taxonomy','clueminer'])mkdirSync(resolve(this.directory,part),{recursive:true});
   }
   // stages: {detector,clueMiner,classifier} settings from paperStages(), each with matchesPaper.
   // v2 replaced the v1 `models` map of plain model names with these per-stage settings.
@@ -37,7 +38,13 @@ export class PaperStore {
   listRuns(){return readdirSync(resolve(this.directory,'runs')).filter(name=>name.endsWith('.json')).map(name=>readJson(resolve(this.directory,'runs',name))).sort((a,b)=>a.createdAt.localeCompare(b.createdAt)||a.id.localeCompare(b.id));}
   image(id){return readFileSync(resolve(this.directory,'images',`${safeName(id)}.jpg`));}
   // The record and its photo. Deleting what is not there is not an error.
-  deleteRun(id){rmSync(this.runPath(id),{force:true});rmSync(resolve(this.directory,'images',`${safeName(id)}.jpg`),{force:true});}
+  deleteRun(id){rmSync(this.runPath(id),{force:true});rmSync(resolve(this.directory,'images',`${safeName(id)}.jpg`),{force:true});rmSync(this.featuresPath(id),{force:true});}
+  // Keypoints of the photo (adapters.parseFeatures). One file: a line of JSON
+  // {version,model,width,height,count,dim}, a newline, then count x 2 float32 keypoints and count x dim
+  // float32 descriptors (little-endian). Whoever compares photos reads it; nothing here does.
+  featuresPath(id){return resolve(this.directory,'features',`${safeName(id)}.bin`);}
+  saveFeatures(id,{keypoints,descriptors,...header}){const path=this.featuresPath(id),temporary=`${path}.${process.pid}.tmp`;writeFileSync(temporary,Buffer.concat([Buffer.from(`${JSON.stringify(header)}\n`),keypoints,descriptors]));renameSync(temporary,path);return header;}
+  featuresHeader(id){const path=this.featuresPath(id);if(!existsSync(path))return null;const bytes=readFileSync(path),end=bytes.indexOf(10);return end<0?null:JSON.parse(bytes.subarray(0,end).toString('utf8'));}
   // File hand-off: where requests wait for an answer, and the record parked for a given image.
   get handoffDirectory(){return resolve(this.directory,'handoff');}
   // Parked means waiting for a hand-off answer at the Detector (status pending) or, once extracted,

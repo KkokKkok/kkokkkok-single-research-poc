@@ -36,6 +36,11 @@
 //   ANALYSIS_NAME_SEARCH    'false' skips the name search. It needs NAVER_APIHUB_CLIENT_ID and
 //                           NAVER_APIHUB_CLIENT_SECRET (the local search API), and a position in the request
 //   ANALYSIS_NAME_RADIUS_M  how near the first result must be, default 1000
+//   ANALYSIS_OCR_SEARCH     'false' skips typing the OCR's lines into the map (paper-ocr-names.mjs). It
+//                           uses the name search's map and radius, so it is off when that is off
+//   ANALYSIS_PHOTO_FEATURES 'false' skips the photo's keypoints (scripts/features.py, kept beside the photo
+//                           for the cumulative analysis to compare photos). They are made only where
+//                           FEATURES_PYTHON or FEATURES_URL names the tool, while the model works.
 //   ANALYSIS_DISPLAY        'false' skips the card wording (riskFactors[].display is then null and the
 //                           app shows the rule sheet's row and the clue's sentences, as before 2026-12-08)
 import http from 'node:http';
@@ -51,6 +56,7 @@ import { currentDisplay } from './lib/paper-display.mjs';
 import { startToolWorkers } from './lib/tool-workers.mjs';
 import { linkingTierFor } from './lib/paper-rules.mjs';
 import { searchRunNames,nameSearchCounts,NAME_RADIUS_M } from './lib/paper-names.mjs';
+import { searchOcrNames,ocrSearchCounts } from './lib/paper-ocr-names.mjs';
 import { naverPlaceSearch } from './lib/paper-score.mjs';
 import { TIERED_POLICY,tierForLinking } from './lib/paper-risk-tiers.mjs';
 import { maskRunRegions } from './lib/paper-masks.mjs';
@@ -87,7 +93,9 @@ export const boxSources=run=>(run.clues||[]).reduce((counts,clue)=>{const source
 // is started and the record ends as failed with service:CANCELLED; what the steps had saved is kept.
 const STOPPED=Symbol('cancelled');
 // names: {search,radiusM} or null (no name search). position: () => {latitude,longitude} or null.
-export async function analyzeRun({store,id,stages,llm,tools,masks=true,evidence=false,display=false,names=null,position=()=>null,onStep=()=>{},cancelled=()=>false}){
+// ocrSearch: true types the OCR's lines into the names' map as well (needs names).
+// photoFeatures: true keeps the photo's keypoints beside it (tools.features), for comparing photos later.
+export async function analyzeRun({store,id,stages,llm,tools,masks=true,evidence=false,display=false,names=null,ocrSearch=false,photoFeatures=false,position=()=>null,onStep=()=>{},cancelled=()=>false}){
   let run=store.getRun(id);
   if(!run)return null;
   const finish=state=>{run.service={...run.service,state,finishedAt:new Date().toISOString()};return store.saveRun(run);};
@@ -117,6 +125,28 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,evidence=
     const direct=tools.ocr;
     tools={...tools,ocr:async bytes=>{if(early.sha===null)await early.result.catch(()=>{});return early.sha===sha(bytes)?early.result:direct(bytes);}};
   }
+  // The photo's keypoints (scripts/features.py): they need only the photo, so they are made now, beside
+  // everything else, and kept in a file next to it. Nothing of the inspection depends on them: a failure
+  // is one entry in the record (photoFeatures.status 'failed') and the analysis goes on. A record deleted
+  // meanwhile gets no file.
+  let featuring=null;
+  if(photoFeatures&&tools.features&&!store.featuresHeader(id)&&!cancelled()){
+    const began=Date.now();
+    featuring={seconds:null,outcome:tools.features(store.image(id)).then(found=>store.getRun(id)?{status:'done',...store.saveFeatures(id,found)}:null)
+      .catch(()=>({status:'failed'})).finally(()=>{featuring.seconds=tenths(Date.now()-began);})};
+  }
+  // The OCR's lines typed into the map (paper-ocr-names.mjs): started as soon as the whole-photo
+  // reading is there, so it runs while the model extracts and judges, and collected after the region
+  // step, which ties the lines to the clues. No language model takes part. A text both this and the
+  // name search type is asked once. Its searches are in no step's parts: `ocrSearchAlongside` is how
+  // long it took, and the `ocrSearch` step is what was left to wait for.
+  let reading=null;
+  if(names){const asked=new Map(),direct=names.search;names={...names,search:query=>{if(!asked.has(query))asked.set(query,direct(query));return asked.get(query);}};}
+  if(early&&names&&ocrSearch&&!run.ocrSearch){
+    const began=Date.now(),search=names.search,image=run.image;
+    reading={seconds:null,outcome:early.result.then(read=>searchOcrNames({reading:read,image,position:position(),search:async query=>{if(cancelled())throw STOPPED;return search(query);},radiusM:names.radiusM}))
+      .catch(()=>null).finally(()=>{reading.seconds=tenths(Date.now()-began);})};
+  }
   const alongside=llm;
   llm=clock('model',llm);tools={...tools,ocr:clock('ocr',tools.ocr),detect:clock('detect',tools.detect),segment:clock('segment',tools.segment)};
   const timed=async(name,step)=>{if(cancelled())throw STOPPED;spent={};const started=Date.now();const result=await step();if(cancelled())throw STOPPED;run=result??run;run.service={...run.service,seconds:{...run.service?.seconds,[name]:tenths(Date.now()-started)}};store.saveRun(run);onStep(name,run,Object.fromEntries(Object.entries(spent).map(([part,now])=>[part,{calls:now.calls,seconds:tenths(now.ms)}])));};
@@ -144,6 +174,11 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,evidence=
     // region step is only what was left to wait for.
     if(early?.seconds!==null&&early){run.service={...run.service,seconds:{...run.service.seconds,ocrAlongside:early.seconds}};store.saveRun(run);}
   }
+  // A search that could not be made leaves the record without the field: the clues keep their reading.
+  if(reading&&run.regions){
+    await timed('ocrSearch',async()=>{const found=await reading.outcome;if(!found)return run;run.ocrSearch=found;return store.saveRun(run);});
+    run.service={...run.service,seconds:{...run.service.seconds,ocrSearchAlongside:reading.seconds}};store.saveRun(run);
+  }
   // Quoted text the whole-photo OCR did not read: the model says where it is, that place is cut out,
   // enlarged and read once per clue (a reading is about 18 s; the four turns of the full recheck took
   // far longer for text that was then not read anyway). Not read: the clue gets the model's box, marked
@@ -158,6 +193,10 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,evidence=
   if(wording){
     await timed('display',async()=>{const outcome=await wording.outcome;return applyRunDisplay({store,run,outcome});});
     run.service={...run.service,seconds:{...run.service.seconds,displayAlongside:wording.seconds}};
+  }
+  if(featuring){
+    const made=await featuring.outcome;
+    if(made){run.photoFeatures={...made,createdAt:new Date().toISOString()};run.service={...run.service,seconds:{...run.service.seconds,featuresAlongside:featuring.seconds}};}
   }
   run=finish('completed');
   // Evidence, after the inspection is completed: whoever waits for the result has it already, and
@@ -180,6 +219,8 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,evidence=
 export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_DIR||resolve(dataDir,'service')),apiKey=(process.env.ANALYSIS_API_KEY||'').trim(),
   provider=modelProvider(),llm=provider.llm,tools=realAdapters,stages=provider.stages,prepare=prepareImage,masks=process.env.ANALYSIS_INCLUDE_MASKS!=='false',evidence=process.env.ANALYSIS_EVIDENCE!=='false',display=process.env.ANALYSIS_DISPLAY!=='false',
   names=process.env.ANALYSIS_NAME_SEARCH==='false'?null:{search:naverPlaceSearch,radiusM:Number(process.env.ANALYSIS_NAME_RADIUS_M)>0?Number(process.env.ANALYSIS_NAME_RADIUS_M):NAME_RADIUS_M},
+  ocrSearch=process.env.ANALYSIS_OCR_SEARCH!=='false',
+  photoFeatures=process.env.ANALYSIS_PHOTO_FEATURES!=='false'&&Boolean(process.env.FEATURES_PYTHON||process.env.FEATURES_URL),
   requireConfiguration=true,allowedHosts=(process.env.ANALYSIS_API_HOSTS||'').split(',').map(value=>value.trim().toLowerCase()).filter(Boolean),log=()=>{}}={}){
   const store=new PaperStore(directory),waiting=[],deleted=new Set(),cancelled=new Set();
   // Where each waiting photo was taken, as the request said. In memory only, and only until the photo
@@ -198,8 +239,8 @@ export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_D
       while(!closing&&waiting.length){
         const id=waiting.shift();
         try{
-          const run=await analyzeRun({store,id,stages:stages(),llm,tools,masks,evidence,display,names,position:()=>positions.get(id)??null,cancelled:()=>cancelled.has(id),
-            onStep:(name,now,parts)=>log({inspectionId:id,step:name,seconds:now.service.seconds[name],...(Object.keys(parts).length?{parts}:{}),...(name==='names'?{names:nameSearchCounts(now)}:{})})});
+          const run=await analyzeRun({store,id,stages:stages(),llm,tools,masks,evidence,display,names,ocrSearch,photoFeatures,position:()=>positions.get(id)??null,cancelled:()=>cancelled.has(id),
+            onStep:(name,now,parts)=>log({inspectionId:id,step:name,seconds:now.service.seconds[name],...(Object.keys(parts).length?{parts}:{}),...(name==='names'?{names:nameSearchCounts(now)}:{}),...(name==='ocrSearch'?{ocrSearch:ocrSearchCounts(now)}:{})})});
           if(run)log({inspectionId:id,state:run.service.state,clues:run.clues.length,boxes:boxSources(run),errors:run.errors.map(entry=>`${entry.stage}:${entry.code}`),...elapsed(run.service)});
         }catch{
           // A step threw instead of recording its error. Only the fact is kept: no provider text.

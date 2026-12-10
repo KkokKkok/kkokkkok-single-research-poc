@@ -2,12 +2,14 @@
 
     python worker-server.py ocr        [--host 0.0.0.0] [--port 8000]
     python worker-server.py grounding  [--host 0.0.0.0] [--port 8000]
+    python worker-server.py features   [--host 0.0.0.0] [--port 8000]
 
     GET  /health  {"kind": ..., "ready": true}
     POST /run     JSON body, JSON answer in the same shape the one-shot script prints:
         ocr        {"image": base64 JPEG, "settings": {"KKOK_OCR_LANGS": "korean", ...}?}
         grounding  {"image": base64 JPEG, "queries": [{"cueId", "query"}], "threshold"?, "textThreshold"?}
                 or {"image": base64 JPEG, "boxes": [{"id", "bbox"}], "maskSide"?}   (Segment Anything, segment.py)
+        features   {"image": base64 JPEG}   (keypoints for comparing photos, features.py)
 
 The worker keeps nothing between requests and never calls another worker: the caller decides the order.
 Standard library only, so the image needs nothing beyond the model's own requirements.
@@ -27,6 +29,9 @@ def runner(kind):
                 raise ValueError("Invalid settings")
             return module.extract(base64.b64decode(payload["image"], validate=True), settings)
         return run
+    if kind == "features":
+        module = importlib.import_module("features")
+        return lambda payload: module.extract(base64.b64decode(payload["image"], validate=True))
     # The grounding worker answers two kinds of request, told apart by their fields: detector queries
     # (detect.py) and boxes to cut out (segment.py). Each model is loaded on its first request.
     detect = importlib.import_module("detect").detect
@@ -37,7 +42,7 @@ def runner(kind):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("kind", choices=["ocr", "grounding"])
+    parser.add_argument("kind", choices=["ocr", "grounding", "features"])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     # Set by a parent that starts the worker itself (lib/tool-workers.mjs): the worker ends when that
