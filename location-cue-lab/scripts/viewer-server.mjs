@@ -17,8 +17,12 @@ const root=resolve(flag('--dir')||fileURLToPath(new URL('../private-data/paper/v
 const reviewsPath=resolve(flag('--reviews')||fileURLToPath(new URL('../private-data/paper/reviews.json',import.meta.url)));
 const TYPES={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.jpg':'image/jpeg'};
 // The questions the page asks and the answers it may send. Anything else is refused.
-export const REVIEW_FIELDS={box:['right','partial','wrong'],category:['right','wrong'],risk:['yes','no','unsure']};
-const KEY=/^[0-9a-f-]{36}\/clue-\d{1,3}$/;
+// clue (is the clue really in the photo and read correctly), the box answers missing / na (a clue
+// without a box: one was needed / none could be drawn) and the photo-level `missed` (how many clues
+// the analysis did not list, key "<recordId>/photo") are asked by the evaluation page (solo-eval.mjs).
+export const REVIEW_FIELDS={box:['right','partial','wrong','missing','na'],category:['right','wrong'],risk:['yes','no','unsure'],clue:['right','partial','wrong']};
+export const PHOTO_FIELDS={missed:['0','1','2','3','4','5']};
+const KEY=/^[0-9a-f-]{36}\/clue-\d{1,3}$/,PHOTO_KEY=/^[0-9a-f-]{36}\/photo$/;
 
 export async function readReviews(path=reviewsPath){
   if(!existsSync(path))return {version:1,reviews:{}};
@@ -27,7 +31,8 @@ export async function readReviews(path=reviewsPath){
 }
 // Returns the stored answer, or null when the change is not one the page can make.
 export async function applyReview({key,field,value},path=reviewsPath){
-  if(typeof key!=='string'||!KEY.test(key)||!Object.hasOwn(REVIEW_FIELDS,field)||!(value===null||REVIEW_FIELDS[field].includes(value)))return null;
+  const fields=typeof key!=='string'?null:KEY.test(key)?REVIEW_FIELDS:PHOTO_KEY.test(key)?PHOTO_FIELDS:null;
+  if(!fields||!Object.hasOwn(fields,field)||!(value===null||fields[field].includes(value)))return null;
   const stored=await readReviews(path),answer={...(stored.reviews[key]||{})};
   if(value===null)delete answer[field];else answer[field]=value;
   answer.at=new Date().toISOString();
@@ -60,7 +65,10 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
       const file=resolve(root,`.${path==='/'?'/index.html':path}`);
       // Nothing outside the viewer folder, and only the three kinds of file the viewer consists of.
       if(request.method!=='GET'||!(file===root||file.startsWith(root+sep))||!TYPES[extname(file)]){response.writeHead(404).end();return;}
-      response.writeHead(200,{'Content-Type':TYPES[extname(file)],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}).end(await readFile(file));
+      // Read before the headers go out: a file that is not there must end as a 404, and a second
+      // writeHead after the first throws outside this handler and ends the server (seen 2026-12-04).
+      const body=await readFile(file);
+      response.writeHead(200,{'Content-Type':TYPES[extname(file)],'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}).end(body);
     }catch{response.writeHead(404).end();}
   }).listen(port,'127.0.0.1',()=>console.log(`viewer: http://127.0.0.1:${port}/`));
 }

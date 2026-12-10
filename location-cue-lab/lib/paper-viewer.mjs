@@ -56,6 +56,7 @@ export function photoWarning(run,counts=riskLabels(run).counts){
     :{kind:'scene',title:'사진 전체로 위치가 추정됩니다',text:'주소 추정이 이 사진의 위치를 맞혔지만, 지도 검색으로 확인된 단서는 없습니다. 특정 단서 하나가 아니라 장면 전체에서 위치가 드러난 것일 수 있어, 상자를 가리는 것으로는 막기 어렵습니다.'};
 }
 
+// reviewAll: every clue is a review target (the evaluation page of scripts/solo-eval.mjs), not the sample.
 // entries: [{run, korean, title, folder}] in display order. labels: {English name: Korean name}.
 // Every region proposal is kept (`shown` marks the ones the preview would draw), so the page can
 // offer both the tidy default and all candidates.
@@ -68,14 +69,14 @@ export function photoWarning(run,counts=riskLabels(run).counts){
 // led to the place. With internal:false none of that is put into the data: a clue carries its label
 // and a plain reason only, and the guess is reduced to hit or miss. That is the shape a product
 // front end may receive.
-export function viewerData(entries,{labels={},generatedAt=new Date().toISOString(),internal=true,reviewSize=45}={}){
+export function viewerData(entries,{labels={},generatedAt=new Date().toISOString(),internal=true,reviewSize=45,reviewAll=false}={}){
   const toReview=reviewSample(entries,reviewSize);
   const photos=entries.map(({run,korean,title,folder,pick})=>{
     const risk=riskLabels(run),rules=ruleMarks(run),numberOf=new Map(run.clues.map((clue,index)=>[clue.id,index+1]));
     const clues=run.clues.map((clue,index)=>{
       const shown=new Set(displayRegions(clue)),mark=risk.clues[clue.id];
       return {n:index+1,id:clue.id,category:clue.category,
-        review:toReview.has(`${run.id}/${clue.id}`),rule:rules.clues[clue.id],combinations:rules.combinations.filter(combo=>combo.clueIds.includes(clue.id)).map(combo=>combo.id),confirmed:mark.label==='confirmed',evidence:internal?mark.evidence:[],
+        review:reviewAll||toReview.has(`${run.id}/${clue.id}`),rule:rules.clues[clue.id],combinations:rules.combinations.filter(combo=>combo.clueIds.includes(clue.id)).map(combo=>combo.id),confirmed:mark.label==='confirmed',evidence:internal?mark.evidence:[],
         taxonomy:clue.taxonomy?{number:clue.taxonomy.number,name:clue.taxonomy.name,ko:labels[clue.taxonomy.name]||clue.taxonomy.name,group:clue.taxonomy.group??null,groupKo:clue.taxonomy.group?(labels[clue.taxonomy.group]||clue.taxonomy.group):null}:null,
         located:mark.located,locatedBy:mark.locatedBy,quotes:hasQuotedText(clue),localization:clue.localization??null,
         ko:korean?.[clue.id]?withRaisedNote(korean[clue.id],rules.clues[clue.id]):null,en:withRaisedNote(clue.detail,rules.clues[clue.id]),textTargets:clue.textTargets||[],objectTargets:clue.objectTargets||[],
@@ -144,6 +145,8 @@ main{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(320px,1fr);min-he
 .review{margin-top:6px;padding:6px 8px;border:1px dashed var(--line);border-radius:6px;display:grid;gap:4px;cursor:default}.review .q{display:flex;gap:5px;align-items:center;flex-wrap:wrap;font-size:12px}.review .q span{min-width:64px;color:var(--muted)}
 .review button{border:1px solid var(--line);background:var(--bg);border-radius:5px;padding:1px 8px;cursor:pointer;font-size:12px}.review button.on{background:var(--accent);border-color:var(--accent);color:#fff}
 .todo{display:inline-block;border-radius:4px;padding:0 6px;font-size:11px;font-weight:700;margin-left:6px;background:var(--accent);color:#fff}.todo.done{background:transparent;color:var(--muted);border:1px solid var(--line)}
+.sum table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}.sum th,.sum td{border-bottom:1px solid var(--line);padding:5px 8px;text-align:right;white-space:nowrap}.sum th:first-child,.sum td:first-child{text-align:left}.sum tbody tr{cursor:pointer}.sum tbody tr:hover{background:var(--soft)}.sum tfoot td{font-weight:700}.sum .scroll{overflow-x:auto}
+.cards{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 14px;min-width:190px;flex:1}.card h3{margin:0;font-size:13px;color:var(--muted)}.card b{display:block;font-size:22px}.card span{font-size:12px;color:var(--muted)}
 .saved{font-size:12px;color:var(--muted)}.saved.bad{color:#c62f24}
 .tier{display:inline-block;border-radius:4px;padding:0 5px;font-size:11px;font-weight:700;margin-right:5px;color:#fff;background:#8a8a82}.tier.high{background:#c62f24}.tier.medium{background:#b9770e}
 .cat{font-weight:700}.tax{color:var(--muted);font-size:12px}.ko{margin-top:2px}.small{font-size:12px;color:var(--muted);margin-top:3px}
@@ -167,6 +170,7 @@ details{margin-top:4px}summary{cursor:pointer;color:var(--muted);font-size:12px}
     <label><input id="fTodo" type="checkbox"> 검토가 남은 사진만</label>
     <div class="count" id="count"></div>
     <div class="count" id="progress"></div>
+    <div class="row" id="summaryRow" style="display:none"><button class="btn" id="summaryBtn">평가 요약 (시간·정확도)</button></div>
     <div class="row"><button class="btn" id="exportReviews">검토 결과 내려받기</button><span class="saved" id="saved"></span></div>
   </div>
   <div class="list" id="list"></div>
@@ -212,17 +216,23 @@ const visible=new Map();   // photo id -> Set of clue numbers whose boxes are on
 let filtered=[],current=null,hover=null;
 // Reviews: what a person said about a clue. Kept by the local viewer server when the page is served
 // by it (reviews.json), and in this browser otherwise; "내려받기" writes them to a file either way.
-const QUESTIONS=[['box','상자 위치',[['right','맞음'],['partial','일부만'],['wrong','틀림']]],['category','범주',[['right','맞음'],['wrong','틀림']]],['risk','실제 위험',[['yes','위험함'],['no','아님'],['unsure','모르겠음']]]];
+// The evaluation page (DATA.evaluation, written by scripts/solo-eval.mjs) asks two things about every
+// clue: is the clue itself right (it is in the photo and read correctly), and is its box in the right
+// place. A clue without a box is asked whether it should have had one. Per photo it asks how many
+// location clues the analysis did not list.
+const EVAL=DATA.evaluation||null;
+const QUESTIONS=EVAL?[['clue','단서 추출',[['right','맞음'],['partial','일부만'],['wrong','틀림']]],['box','상자 위치',[['right','맞음'],['partial','일부만'],['wrong','틀림']]]]:[['box','상자 위치',[['right','맞음'],['partial','일부만'],['wrong','틀림']]],['category','범주',[['right','맞음'],['wrong','틀림']]],['risk','실제 위험',[['yes','위험함'],['no','아님'],['unsure','모르겠음']]]];
+const NO_BOX=['box','상자 없음',[['missing','있어야 함'],['na','없어도 됨']]],MISSED=['0','1','2','3','4','5'];
 let reviews={};
 const served=location.protocol==='http:'||location.protocol==='https:';
 const keyOf=(photo,clue)=>photo.id+'/'+clue.id;
-const asked=clue=>QUESTIONS.filter(([field])=>field!=='box'||clue.regions.length>0);
+const asked=clue=>EVAL&&!clue.regions.length?[QUESTIONS[0],NO_BOX]:QUESTIONS.filter(([field])=>field!=='box'||clue.regions.length>0);
 const isDone=(photo,clue)=>{const answer=reviews[keyOf(photo,clue)]||{};return asked(clue).every(([field])=>answer[field]);};
 function progress(){
   let total=0,done=0;
   for(const photo of DATA.photos)for(const clue of photo.clues)if(clue.review){total++;if(isDone(photo,clue))done++;}
   const extra=Object.keys(reviews).filter(key=>QUESTIONS.some(([field])=>reviews[key][field])).length-done;
-  $('progress').textContent='검토 '+done+' / '+total+' (확인된 위험 전부와 잠재 위험 표본)'+(extra>0?' · 그 밖에 '+extra+'개':'');
+  $('progress').textContent='검토 '+done+' / '+total+(EVAL?' (모든 단서)':' (확인된 위험 전부와 잠재 위험 표본)'+(extra>0?' · 그 밖에 '+extra+'개':''));
 }
 function note(text,bad){const el=$('saved');el.textContent=text;el.className='saved'+(bad?' bad':'');}
 async function loadReviews(){
@@ -287,7 +297,7 @@ function applyFilters(){
   $('list').innerHTML=filtered.map(photo=>{
     const head=(photo.folder||'기타')!==last?'<div class="folder">'+esc(last=photo.folder||'기타')+'</div>':'';
     const dot=photo.guess?'<span class="dot '+(photo.guess.hit?'hit':'miss')+'" title="'+esc(photo.guess.text)+'"></span>':'<span class="dot" title="주소 추정 없음"></span>';
-    return head+'<button class="item'+(current&&photo.id===current.id?' on':'')+'" data-id="'+photo.id+'">'+dot+esc(photo.title)+(photo.pick?'<span class="flag pick">확인 '+photo.pick.order+'</span>':'')+(photo.warning?'<span class="flag'+(photo.warning.kind==='scene'?'':' also')+'" title="'+esc(photo.warning.title)+'">사진 경고</span>':'')+'<span class="meta">'+(photo.risk.high?'높음 '+photo.risk.high+' · ':'')+(photo.risk.medium?'중간 '+photo.risk.medium+' · ':'')+(photo.combinations.length?'조합 '+photo.combinations.length+' · ':'')+'단서 '+photo.clues.length+' · '+(photo.linked?'상자 '+photo.boxes:'상자 없음')+'</span></button>';
+    return head+'<button class="item'+(current&&photo.id===current.id?' on':'')+'" data-id="'+photo.id+'">'+dot+esc(photo.title)+(photo.pick?'<span class="flag pick">확인 '+photo.pick.order+'</span>':'')+(photo.warning?'<span class="flag'+(photo.warning.kind==='scene'?'':' also')+'" title="'+esc(photo.warning.title)+'">사진 경고</span>':'')+'<span class="meta">'+(photo.timing?(photo.timing.totalSeconds===null?'시간 없음':photo.timing.totalSeconds+'초')+(photo.timing.state==='completed'?'':photo.timing.state==='failed'?' (실패)':' (분석 중)')+' · ':'')+(photo.risk.high?'높음 '+photo.risk.high+' · ':'')+(photo.risk.medium?'중간 '+photo.risk.medium+' · ':'')+(photo.combinations.length?'조합 '+photo.combinations.length+' · ':'')+'단서 '+photo.clues.length+' · '+(photo.linked?'상자 '+photo.boxes:'상자 없음')+'</span></button>';
   }).join('')||'<div class="empty">조건에 맞는 사진이 없습니다.</div>';
   // The position counter and the previous/next buttons depend on the filtered list, so redraw either way.
   show(current&&filtered.some(photo=>photo.id===current.id)?current:filtered[0]||null,true);
@@ -297,19 +307,75 @@ function show(photo,keepScroll=false){
   for(const item of document.querySelectorAll('.item'))item.classList.toggle('on',Boolean(photo)&&item.dataset.id===photo.id);
   if(!photo){$('stage').innerHTML='<div class="empty">사진을 고르세요.</div>';$('clues').innerHTML='';$('groups').innerHTML='';return;}
   const index=filtered.findIndex(candidate=>candidate.id===photo.id);
-  const guess=photo.guess?'<div class="guess'+(photo.guess.hit?' hit':'')+'"><strong>주소 추정</strong> · '+esc(photo.guess.text)+(DATA.internal?'<br>모델이 낸 답 (내부 평가용): '+(photo.guess.addresses.map(address=>'<code>'+esc(address)+'</code>').join(' ')||'없음'):'')+'</div>':'<div class="guess">주소 추정을 하지 않은 사진입니다.</div>';
+  const guess=EVAL?'':photo.guess?'<div class="guess'+(photo.guess.hit?' hit':'')+'"><strong>주소 추정</strong> · '+esc(photo.guess.text)+(DATA.internal?'<br>모델이 낸 답 (내부 평가용): '+(photo.guess.addresses.map(address=>'<code>'+esc(address)+'</code>').join(' ')||'없음'):'')+'</div>':'<div class="guess">주소 추정을 하지 않은 사진입니다.</div>';
   $('stage').innerHTML='<div class="head"><button class="nav" id="prev"'+(index<=0?' disabled':'')+'>← 이전</button><h2>'+esc(photo.title)+'</h2><span class="count">'+(index+1)+' / '+filtered.length+'</span><button class="nav" id="next"'+(index>=filtered.length-1?' disabled':'')+'>다음 →</button></div>'+
     (photo.pick?'<div class="pick"><strong>확인 부탁 '+photo.pick.order+'</strong> · '+esc(photo.pick.ask)+'</div>':'')+
     (photo.warning?'<div class="warn'+(photo.warning.kind==='scene'?' scene':'')+'" id="warning"><strong>사진 경고 · '+esc(photo.warning.title)+'</strong><br>'+esc(photo.warning.text)+'</div>':'')+
     '<div class="imgwrap"><img alt="'+esc(photo.title)+'" src="'+esc(photo.image)+'"><svg id="svg" viewBox="0 0 '+photo.width+' '+photo.height+'" preserveAspectRatio="none"></svg></div>'+
-    guess+'<div class="guess'+(topRisk(photo)==='high'?' hit':'')+'"><strong>위험도</strong> · 높음 '+photo.risk.high+' · 중간 '+photo.risk.medium+' · 낮음 '+photo.risk.low+(photo.risk.judged?'':'<br>규칙에 따른 단서별 판정을 하지 않은 사진입니다. 범주 기본값으로 표시합니다.')+
+    guess+timingBlock(photo)+missedBlock(photo)+'<div class="guess'+(topRisk(photo)==='high'?' hit':'')+'"><strong>위험도</strong> · 높음 '+photo.risk.high+' · 중간 '+photo.risk.medium+' · 낮음 '+photo.risk.low+(photo.risk.judged?'':'<br>규칙에 따른 단서별 판정을 하지 않은 사진입니다. 범주 기본값으로 표시합니다.')+
       photo.combinations.map(combo=>'<br><span class="label '+combo.risk+'" style="margin-left:0">조합 '+RISK_KO[combo.risk]+'</span> '+esc(combo.type==='guess'?'주소 추정 적중':combo.type)+' · 단서 '+combo.clueNs.join(' + ')+' → '+UNIT_KO[combo.unit]+' · '+esc(combo.reason)+(combo.supportingNs&&combo.supportingNs.length?' 함께 든 단서 '+combo.supportingNs.join(', ')+'번은 혼자서는 위치가 나오지 않아 등급을 유지합니다.':'')).join('')+
-      '<br><span class="rule">'+(photo.measured.searched?'지도 검색으로 확인된 단서 '+photo.measured.confirmed+'개. 조합 검색 '+photo.measured.combinations+'회 중 '+photo.measured.revealingCombinations+'회에서 실제 위치가 나왔습니다.':'촬영 위치가 없는 사진이라 지도 검색으로 확인하지 못했습니다.')+'</span></div>'+
+      (EVAL?'':'<br><span class="rule">'+(photo.measured.searched?'지도 검색으로 확인된 단서 '+photo.measured.confirmed+'개. 조합 검색 '+photo.measured.combinations+'회 중 '+photo.measured.revealingCombinations+'회에서 실제 위치가 나왔습니다.':'촬영 위치가 없는 사진이라 지도 검색으로 확인하지 못했습니다.')+'</span>')+'</div>'+
     '<p class="info">'+(photo.linked?'':'이 사진은 영역 연결을 하지 않아 상자가 없습니다. ')+'기록 '+esc(photo.id)+'</p>';
   $('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);
   $('svg').onclick=event=>{const n=event.target.dataset?.n;if(n)flash(Number(n));};
+  for(const button of document.querySelectorAll('#missed button'))button.onclick=async()=>{
+    await saveReview(photo,{id:'photo'},'missed',button.dataset.value);
+    const now=(reviews[photo.id+'/photo']||{}).missed;
+    for(const other of document.querySelectorAll('#missed button'))other.classList.toggle('on',other.dataset.value===now);
+  };
   renderLevels();renderGroups();renderClues();renderBoxes();
   if(!keepScroll)document.querySelector('.item.on')?.scrollIntoView({block:'nearest'});
+}
+// Evaluation page only: how long the analysis took, step by step, and inside a step where the time went
+// (calls made at the same time each count in full, so the parts can exceed the step).
+const PART_KO={model:'모델',ocr:'OCR',detect:'검출기',segment:'마스크'};
+const secondsText=value=>value===null||value===undefined?'–':value+'초';
+function timingBlock(photo){
+  const timing=photo.timing;if(!timing)return '';
+  const parts=step=>{const list=Object.entries(step.parts||{}).map(([part,spent])=>(PART_KO[part]||part)+' '+spent.calls+'회 '+spent.seconds+'초');return list.length?' ('+list.join(', ')+')':'';};
+  return '<div class="guess'+(timing.state==='completed'?'':' hit')+'"><strong>분석 시간</strong> · '+secondsText(timing.totalSeconds)+(timing.state==='completed'?'':' · <strong>'+(timing.state==='failed'?'끝까지 가지 못함':'분석 중')+'</strong> '+esc(timing.errors.join(', ')))+
+    '<br><span class="rule">'+timing.steps.map(step=>esc(step.ko)+' '+step.seconds+'초'+esc(parts(step))).join(' · ')+'</span></div>';
+}
+function missedBlock(photo){
+  if(!EVAL)return '';
+  const now=(reviews[photo.id+'/photo']||{}).missed;
+  return '<div class="review" id="missed"><div class="q"><span style="min-width:0">분석이 놓친 위치 단서 수 (사진에는 있는데 목록에 없는 것)</span>'+MISSED.map(value=>'<button data-value="'+value+'" class="'+(now===value?'on':'')+'">'+(value==='5'?'5개 이상':value+'개')+'</button>').join('')+'</div></div>';
+}
+function tally(photos){
+  const sum={clue:{right:0,partial:0,wrong:0},box:{right:0,partial:0,wrong:0,missing:0,na:0},clues:0,boxed:0,done:0,missed:0,missedPhotos:0};
+  for(const photo of photos){
+    for(const clue of photo.clues){
+      const answer=reviews[keyOf(photo,clue)]||{};
+      sum.clues++;if(clue.regions.length)sum.boxed++;if(isDone(photo,clue))sum.done++;
+      if(Object.hasOwn(sum.clue,answer.clue||''))sum.clue[answer.clue]++;
+      if(Object.hasOwn(sum.box,answer.box||''))sum.box[answer.box]++;
+    }
+    const missed=(reviews[photo.id+'/photo']||{}).missed;
+    if(missed!==undefined){sum.missed+=Number(missed);sum.missedPhotos++;}
+  }
+  return sum;
+}
+const percent=(part,whole)=>whole?(Math.round(part/whole*1000)/10)+'%':'–';
+function showSummary(){
+  const photos=DATA.photos,all=tally(photos),times=photos.map(photo=>photo.timing?.totalSeconds).filter(value=>typeof value==='number');
+  const total=times.reduce((sum,value)=>sum+value,0),round=value=>Math.round(value*10)/10;
+  const steps=[];for(const photo of photos)for(const step of photo.timing?.steps||[])if(!steps.some(known=>known.step===step.step))steps.push(step);
+  const found=all.clue.right+all.clue.partial,judged=found+all.clue.wrong,boxes=all.box.right+all.box.partial+all.box.wrong+all.box.missing;
+  const cells=sum=>'<td>'+sum.clue.right+' / '+sum.clue.partial+' / '+sum.clue.wrong+'</td><td>'+(sum.missedPhotos?sum.missed:'–')+'</td><td>'+sum.box.right+' / '+sum.box.partial+' / '+sum.box.wrong+' / '+sum.box.missing+'</td><td>'+sum.done+' / '+sum.clues+'</td>';
+  const stepSum=step=>round(photos.reduce((sum,photo)=>sum+(photo.timing?.steps.find(entry=>entry.step===step.step)?.seconds||0),0));
+  for(const item of document.querySelectorAll('.item'))item.classList.remove('on');
+  $('stage').innerHTML='<div class="sum"><div class="head"><h2>평가 요약 · '+esc(EVAL.name)+'</h2><span class="count">'+esc(EVAL.model||'')+(EVAL.effort?' · '+esc(EVAL.effort):'')+'</span></div>'+
+    '<div class="cards">'+
+      '<div class="card"><h3>사진 한 장 분석 시간</h3><b>'+(times.length?round(total/times.length)+'초':'–')+'</b><span>평균 · 최단 '+(times.length?Math.min(...times):'–')+'초 · 최장 '+(times.length?Math.max(...times):'–')+'초 · 합계 '+round(total)+'초 ('+times.length+'장)</span></div>'+
+      '<div class="card"><h3>단서 추출 정확도</h3><b>'+percent(all.clue.right,judged)+'</b><span>맞음 '+all.clue.right+' · 일부만 '+all.clue.partial+' · 틀림 '+all.clue.wrong+' (검토 '+judged+' / '+all.clues+') · 일부만 포함 '+percent(found,judged)+'<br>놓친 단서 '+(all.missedPhotos?all.missed+'개 → 찾아낸 비율 '+percent(found,found+all.missed):'아직 입력 안 함')+'</span></div>'+
+      '<div class="card"><h3>상자 정확도</h3><b>'+percent(all.box.right,boxes)+'</b><span>맞음 '+all.box.right+' · 일부만 '+all.box.partial+' · 틀림 '+all.box.wrong+' · 있어야 하는데 없음 '+all.box.missing+' · 일부만 포함 '+percent(all.box.right+all.box.partial,boxes)+'<br>상자가 붙은 단서 '+all.boxed+' / '+all.clues+'</span></div>'+
+    '</div>'+
+    '<div class="scroll"><table><thead><tr><th>사진</th><th>총 시간</th>'+steps.map(step=>'<th>'+esc(step.ko)+'</th>').join('')+'<th>단서</th><th>상자 있음</th><th>추출 맞음/일부/틀림</th><th>놓침</th><th>상자 맞음/일부/틀림/없음</th><th>검토</th></tr></thead><tbody>'+
+    photos.map(photo=>{const own=tally([photo]),timing=photo.timing||{steps:[]};
+      return '<tr data-id="'+photo.id+'"><td>'+esc(photo.title)+(timing.state&&timing.state!=='completed'?' <span class="flag">'+(timing.state==='failed'?'실패':'분석 중')+'</span>':'')+'</td><td>'+secondsText(timing.totalSeconds)+'</td>'+steps.map(step=>'<td>'+(timing.steps.find(entry=>entry.step===step.step)?.seconds??'–')+'</td>').join('')+'<td>'+own.clues+'</td><td>'+own.boxed+'</td>'+cells(own)+'</tr>';}).join('')+
+    '</tbody><tfoot><tr><td>합계</td><td>'+round(total)+'초</td>'+steps.map(step=>'<td>'+stepSum(step)+'</td>').join('')+'<td>'+all.clues+'</td><td>'+all.boxed+'</td>'+cells(all)+'</tr></tfoot></table></div>'+
+    '<p class="info">시간은 초 단위이고, 사진을 한 장씩 순서대로 분석했을 때 한 장이 시작부터 끝까지 걸린 시간입니다. 줄을 누르면 그 사진으로 갑니다.<br>단서 추출 정확도 = 맞음 ÷ 검토한 단서 (목록에 나온 단서가 실제로 사진에 있고 내용이 맞는 비율). 찾아낸 비율 = (맞음 + 일부만) ÷ (맞음 + 일부만 + 놓친 단서).<br>상자 정확도 = 맞음 ÷ (맞음 + 일부만 + 틀림 + 있어야 하는데 없음). "없어도 됨"으로 답한 단서는 세지 않습니다.</p></div>';
+  for(const row of $('stage').querySelectorAll('tbody tr'))row.onclick=()=>show(DATA.photos.find(photo=>photo.id===row.dataset.id));
 }
 function step(delta){const index=filtered.findIndex(photo=>photo.id===current?.id)+delta;if(index>=0&&index<filtered.length)show(filtered[index]);}
 function renderGroups(){
@@ -410,8 +476,9 @@ $('exportReviews').onclick=()=>{
   const blob=new Blob([JSON.stringify({version:1,exportedAt:new Date().toISOString(),reviews},null,1)],{type:'application/json'});
   const link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download='clue-reviews.json';link.click();URL.revokeObjectURL(link.href);
 };
+if(EVAL){$('summaryRow').style.display='';$('summaryBtn').onclick=showSummary;document.querySelector('.filters h1').textContent='단독분석 평가 · '+EVAL.name;}
 fillFilters();
-loadReviews().then(()=>{progress();applyFilters();});
+loadReviews().then(()=>{progress();applyFilters();if(EVAL)showSummary();});
 })();
 </script>
 </body></html>

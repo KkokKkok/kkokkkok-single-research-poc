@@ -27,7 +27,14 @@ test('the viewer server stores only answers the page can give',async()=>{
     for(const bad of [{key,field:'note',value:'x'},{key,field:'box',value:'maybe'},{key:'../x/clue-1',field:'box',value:'right'},{key:'__proto__',field:'box',value:'right'},{key,field:'box'}])
       assert.equal(await applyReview(bad,path),null);
     assert.deepEqual(Object.keys((await readReviews(path)).reviews),[key]);
-    assert.deepEqual(Object.keys(REVIEW_FIELDS),['box','category','risk']);
+    assert.deepEqual(Object.keys(REVIEW_FIELDS),['box','category','risk','clue']);
+    // The evaluation page's answers: the clue itself, a box that is missing, and clues missed in the photo.
+    const photoKey=key.replace(/clue-3$/,'photo');
+    assert.equal((await applyReview({key,field:'clue',value:'partial'},path)).clue,'partial');
+    assert.equal((await applyReview({key,field:'box',value:'missing'},path)).box,'missing');
+    assert.equal((await applyReview({key:photoKey,field:'missed',value:'2'},path)).missed,'2');
+    for(const bad of [{key:photoKey,field:'missed',value:'9'},{key:photoKey,field:'box',value:'right'},{key,field:'missed',value:'1'}])
+      assert.equal(await applyReview(bad,path),null);
   }finally{rmSync(directory,{recursive:true,force:true});}
 });
 

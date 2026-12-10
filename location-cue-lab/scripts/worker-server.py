@@ -40,7 +40,25 @@ def main():
     parser.add_argument("kind", choices=["ocr", "grounding"])
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    # Set by a parent that starts the worker itself (lib/tool-workers.mjs): the worker ends when that
+    # process ends, however it ends. (Waiting on standard input instead made the first request hang on
+    # Windows, 2026-12-03: a blocked read of the pipe holds up whatever else touches that handle.)
+    parser.add_argument("--parent-pid", type=int, default=0)
     args = parser.parse_args()
+    if args.parent_pid:
+        def watch():
+            try:
+                if os.name == "nt":
+                    import ctypes
+                    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel.OpenProcess.restype = ctypes.c_void_p
+                    handle = kernel.OpenProcess(0x00100000, False, args.parent_pid)   # SYNCHRONIZE
+                    if handle: kernel.WaitForSingleObject(ctypes.c_void_p(handle), 0xFFFFFFFF)
+                else:
+                    import time
+                    while os.getppid() == args.parent_pid: time.sleep(1)
+            finally: os._exit(0)
+        threading.Thread(target=watch, daemon=True).start()
     run = runner(args.kind)
     # One inference at a time: the models are not safe to call from two threads and would share the CPU anyway.
     busy = threading.Lock()

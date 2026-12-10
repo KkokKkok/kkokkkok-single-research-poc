@@ -48,11 +48,17 @@ async function runWorker(url,kind,input,extraEnv,timeout){
 // service calls it when the inspection being analyzed is cancelled (it analyzes one at a time).
 const running=new Set();
 export const stopTools=()=>{for(const stop of [...running])stop();};
-export function runPython(kind,script,input,extraEnv={},timeout=900000){
-  const url=workerUrl(kind);if(url)return runWorker(url,kind,input,extraEnv,timeout);
+// The environment a tool's Python process runs in: where its models are cached. The same for a
+// one-shot run and for a resident worker (tool-workers.mjs).
+export function toolEnv(kind,extraEnv={}){
   const cache=cachePath(kind);mkdirSync(cache,{recursive:true});
   const env={...process.env,PYTHONDONTWRITEBYTECODE:'1',HF_HUB_DISABLE_TELEMETRY:'1',HF_HUB_DISABLE_SYMLINKS_WARNING:'1',HF_HOME:cache,...extraEnv};
   if(kind==='ocr')Object.assign(env,{USERPROFILE:cache,PADDLE_PDX_CACHE_HOME:cache,HF_HOME:resolve(cache,'huggingface'),MODELSCOPE_CACHE:resolve(cache,'modelscope'),PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK:'True'});
+  return env;
+}
+export function runPython(kind,script,input,extraEnv={},timeout=900000){
+  const url=workerUrl(kind);if(url)return runWorker(url,kind,input,extraEnv,timeout);
+  const env=toolEnv(kind,extraEnv);
   return new Promise((accept,reject)=>{
     const child=spawn(pythonPath(kind),['-B','-X','utf8',resolve(root,'scripts',script)],{env,windowsHide:true,stdio:['pipe','pipe','pipe']});let chunks=[],size=0,done=false;
     const started=Date.now();let tail='';

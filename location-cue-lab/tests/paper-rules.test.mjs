@@ -37,8 +37,9 @@ test('a combination is kept only when the sheet admits it',()=>{
     combo('A1',['clue-1','clue-8'],'few'),                 // an unknown clue
     combo('A1',['clue-1','clue-2'],'few',''),              // no reason given
     combo('Z9',['clue-2','clue-4'],'few'),                 // a type the sheet does not list
+    combo('A9',['clue-2','clue-4'],'point'),               // the row added 2026-12-04 keeps its own type
   ]),ids);
-  assert.deepEqual(result.combinations.map(item=>[item.id,item.type,item.clueIds.length,item.unit,item.risk]),[['combo-0','A1',2,'few','medium'],['combo-1','A2',3,'point','high'],['combo-2','other',2,'few','medium']]);
+  assert.deepEqual(result.combinations.map(item=>[item.id,item.type,item.clueIds.length,item.unit,item.risk]),[['combo-0','A1',2,'few','medium'],['combo-1','A2',3,'point','high'],['combo-2','other',2,'few','medium'],['combo-3','A9',2,'point','high']]);
   assert.deepEqual(result.rejected.map(item=>item.code),['MEMBER_ALREADY_POINT','MEMBER_REGIONAL','NOT_NARROWER','MEMBERS_INVALID','MEMBERS_INVALID','INCOMPLETE']);
 });
 
@@ -46,6 +47,10 @@ test('the model is given the clue text only and is asked again after a bad answe
   const prompt=rulePrompt([{...clues[0],regions:[{bbox:[0,0,1,1]}],textTargets:['합정']}]);
   assert.ok(prompt.includes('"detail": "Station sign reads \\"합정\\""')&&!prompt.includes('bbox')&&!prompt.includes('textTargets'));
   assert.ok(prompt.includes('Never name or guess the actual place'));
+  // The sheet of 2026-12-05: row A9 (added 2026-12-04, its second member narrowed 2026-12-05 to the building
+  // the name is on) and the exclusion of a name with no letter read reach the model.
+  assert.equal(RULE_VERSION,'kkokkkok-rules-2026-12-05');
+  assert.ok(prompt.includes('- A9 일부만 읽힌 고유명 + 그 이름이 붙은 건물·구조물의 특징적 외관 → point\nB. Spatial layout')&&!prompt.includes('같은 건물·구조물')&&prompt.includes('- a member given as a partly read name has no letter that was actually read (예: 판독되지 않는 간판 + 특징적 외관);'));
   const calls=[],replies=['not json',answer(judged,[{type:'A1',clueIds:['clue-1','clue-2'],unit:'few',reason:'함께 보임'}])];
   const result=await judgeClues({clues,model:'m',llm:async request=>{calls.push(request.attempt);return {text:replies.shift(),raw:{responseId:`r${request.attempt}`}};}});
   assert.deepEqual(calls,[1,2]);

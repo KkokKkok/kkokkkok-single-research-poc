@@ -30,6 +30,18 @@ const RISK_ORDER=['low','medium','high'];
 const highest=risks=>RISK_ORDER[Math.max(-1,...risks.map(risk=>RISK_ORDER.indexOf(risk)))]??null;
 const validBox=bbox=>Array.isArray(bbox)&&bbox.length===4&&bbox.every(value=>Number.isFinite(value)&&value>=0&&value<=1)&&bbox[0]<bbox[2]&&bbox[1]<bbox[3];
 
+// The photo's verdict is a grade, riskSummary.level: the highest risk among its clues and the
+// combinations within the photo (narrowed to one point: high; to a few places or a neighbourhood:
+// medium; wider: low). There is no number: riskSummary.score stays null, and the app then shows the
+// grade and the clue counts (android AnalysisResultScreen). A score from the narrowest unit
+// (100 / 60 / 20 / 0, tried 2026-12-04) held a combination outside the rule sheet's table to one unit
+// narrower than its members, and gave the same photo 100 on one run and 60 on the next: the model
+// judged a name a point once, and a few places once, reaching the point through such a combination.
+// Measured 2026-12-04 on 20 photos analysed 3 or 4 times each (claude-fable-5-2, medium): the grade
+// was the same on every run for 18 photos (with that limit on combinations: 17; from the clues alone:
+// 15). The other two moved between high and medium: a kindergarten's name on its bus was a point on
+// one run and only the area the bus serves on the others, and a building was named once with doubt.
+
 // The app picks an icon from `type` and knows only these words.
 const TYPE_BY_CLASS={structure:'building',view:'building'};
 export const factorType=clue=>hasQuotedText(clue)?'text':TYPE_BY_CLASS[clue.rule?.class]??'object';
@@ -100,7 +112,6 @@ export function toInspection(run,{status=inspectionStatus(run),masks=true}={}){
     pipelineVersion:`${INSPECTION_VERSION}+${run.schemaVersion??'paper-clues'}${judged?`+${run.rules.version??RULE_VERSION}`:''}`,
     image:{width:run.image.width,height:run.image.height,coordinateSpace:COORDINATE_SPACE,url:null},
     progress:{extraction:run.detector?'completed':status,rules:judged?'completed':status,regions:linked?'completed':status},
-    // No score: the rule sheet gives a unit per clue, not a number.
     riskSummary:{score:null,level},
     riskFactors,
     visualObservations:[],
