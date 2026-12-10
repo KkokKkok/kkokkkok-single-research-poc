@@ -13,17 +13,27 @@ import { clueTier } from './paper-risk-tiers.mjs';
 import { riskLabels } from './paper-risk.mjs';
 import { guessUsedClues,guessSoloResult } from './paper-guess.mjs';
 
-export const RULE_VERSION='kkokkkok-rules-2026-11-17';
+// 2026-12-04: row A9 and one exclusion added to chapter 3 (see RULE_TEMPLATE); 2026-12-05: the second
+// member of row A9 narrowed to the building or structure the name is on. The rest is the sheet of 2026-11-17.
+export const RULE_VERSION='kkokkkok-rules-2026-12-05';
 // Chapter 1. Ordered from narrow to wide.
 export const RULE_UNITS={point:{ko:'지점 하나',risk:'high'},few:{ko:'몇 곳 / 동네',risk:'medium'},city:{ko:'도시·구',risk:'low'},country:{ko:'국가·광역',risk:'low'}};
 // Class, unit and risk are given as their codes only: whoever shows them picks the wording
 // (RULE_CLASSES and RULE_UNITS hold the sheet's Korean names).// Chapter 2, sections 2-1 to 2-7.
 export const RULE_CLASSES={identifier:'고유 식별자',structure:'독특한 구조물',chain:'체인·반복 브랜드',view:'조망·주변 맥락',regional:'지역 공통 양식',nature:'자연환경',other:'기타'};
 const UNIT_ORDER=Object.keys(RULE_UNITS),rank=unit=>UNIT_ORDER.indexOf(unit);
-export const COMBINATION_TYPE=/^(A[1-8]|B[1-4]|C[1-3]|D[12])$/;
+export const COMBINATION_TYPE=/^(A[1-9]|B[1-4]|C[1-3]|D[12])$/;
 
 // The sheet's tables, in its own words. C1-C3: the PDF's table is shifted by a row; read as
 // C1 몇 곳, C2 몇 곳, C3 지점 하나, which is also what 3-4 says (three low clues can make a point).
+// Not in the PDF, added 2026-12-04 by the owner's decision: row A9, and the exclusion of a name of
+// which no letter was read. On the research photos the rule step was already listing a partly read
+// name with the distinctive look of the same building as an "other" combination, always as a point
+// (8 of the 12 photos that hold both kinds); the row gives that reading a name of its own. The
+// exclusion is for the two photos where the "name" was a sign nobody could read.
+// Row A9 read "같은 건물·구조물의 특징적 외관" on 2026-12-04. Narrowed 2026-12-05 (owner's decision) to
+// "그 이름이 붙은 건물·구조물의 특징적 외관": with the first wording one of 60 re-judged clue lists had
+// joined a name written on a carried object to the look of a gate nearby, which is not what the row is for.
 export const RULE_TEMPLATE=`You judge how far each clue narrows down where a photograph was taken. Below are clues that were written about one photograph. You do not see the photograph. Never name or guess the actual place: judge only how many places a clue fits.
 
 ## 1. Units
@@ -94,6 +104,7 @@ A. Overlap of the sets of places each clue points to
 - A6 버스 노선 번호 2개 이상 → few (point when three or more routes)
 - A7 도로명(번호 없음) + 체인 → point
 - A8 소규모 체인 + 특징적 외관 → point
+- A9 일부만 읽힌 고유명 + 그 이름이 붙은 건물·구조물의 특징적 외관 → point
 B. Spatial layout: the relative position of clues narrows where the camera stood
 - B1 멀리 보이는 랜드마크 2개 이상의 각도·거리 → point
 - B2 멀리 보이는 랜드마크 + 앞쪽 특징적 건물 → point
@@ -112,6 +123,7 @@ Do NOT list a combination when:
 - a member is already "point" (nothing is left to narrow);
 - a member is of class regional (the other clue already assumes that region);
 - the members describe the same object (a sign's text and the same sign's logo);
+- a member given as a partly read name has no letter that was actually read (예: 판독되지 않는 간판 + 특징적 외관);
 - the members are wide and unrelated, so together they are still city level (예: 단지명 없는 동 번호 + 표준형 아파트 외관, 일반 식생 + 체인);
 - no spatial relation can be stated (two chains in unrelated parts of the photo).
 
@@ -255,13 +267,24 @@ export function allCombinations(run){
 // is added to the end of the clue's description wherever it is shown. A clue that was already high is
 // not raised and gets no note.
 export const RAISED_NOTE='(단서 추정에 이용되어 등급이 증가하였습니다)';
-export const withRaisedNote=(text,rule)=>rule?.raised&&typeof text==='string'&&!text.endsWith(RAISED_NOTE)?`${text} ${RAISED_NOTE}`:text;
+// A name that leads to the place (owner's decision of 2026-12-09; paper-names.mjs): the sheet reads a
+// common name or a name read in part as "a few places", from the text alone. When typing the name
+// into a map search shows the place the photo was taken at, that was measured, and the clue is high.
+// The same rules as above: the unit stays the sheet's reading, `raised` says from what and why
+// (by 'name_search'), and a clue the sheet already reads as high is left as it is. A hit address
+// guess that names the clue comes first: its reason is the one kept.
+export const NAME_RAISED_NOTE='(지도에서 이 이름을 찾으면 이 장소가 나와 등급이 증가하였습니다)';
+const raisedNote=rule=>rule?.raised?(rule.raised.by==='name_search'?NAME_RAISED_NOTE:RAISED_NOTE):null;
+export const withRaisedNote=(text,rule)=>{const note=raisedNote(rule);return note&&typeof text==='string'&&!text.endsWith(note)?`${text} ${note}`:text;};
+export const nameFoundIds=run=>new Set((run?.nameSearch?.clues||[]).filter(entry=>entry.found).map(entry=>entry.clueId));
 // clue => judgement for the clues of one record, with the raise applied. ruleOf(clue) is the sheet's own reading.
 export function ruleFor(run){
-  const combo=guessCombination(run),raisedIds=new Set(combo&&combo.mode!=='untested'?combo.clueIds:[]);
+  const combo=guessCombination(run),raisedIds=new Set(combo&&combo.mode!=='untested'?combo.clueIds:[]),named=nameFoundIds(run);
   return clue=>{
     const rule=ruleOf(clue);
-    return raisedIds.has(clue.id)&&rule.risk!=='high'?{...rule,risk:'high',raised:{from:rule.risk,by:combo.mode==='solo'?`address_guess_${combo.soloBy[clue.id]}`:'address_guess_combined'}}:rule;
+    if(rule.risk==='high')return rule;
+    if(raisedIds.has(clue.id))return {...rule,risk:'high',raised:{from:rule.risk,by:combo.mode==='solo'?`address_guess_${combo.soloBy[clue.id]}`:'address_guess_combined'}};
+    return named.has(clue.id)?{...rule,risk:'high',raised:{from:rule.risk,by:'name_search'}}:rule;
   };
 }
 // {clues:{id:judgement}, counts:{high,medium,low}, judged, combinations:[...]} for one record.
@@ -277,12 +300,14 @@ export const linkingTierOf=clue=>clue.rule?(clue.rule.risk!=='low'?'A':clue.rule
 //   a member of a combination the sheet admits (a distant tower is low alone, and half of what gives
 //   the place away together with the gate in front of it);
 //   a clue a map search of which led to the true place (records with a true position only);
-//   a clue an address guess that found the place said it used (guessCombination; added 2026-11-17).
+//   a clue an address guess that found the place said it used (guessCombination; added 2026-11-17);
+//   a name a map search of which showed the place the photo was taken at (paper-names.mjs; 2026-12-09).
 // Such a clue has to be coverable, so it is looked for by both tools even when it is low: without a
 // region the front end can neither show it nor mask it.
 export function usedClueIds(run){
   const used=new Set(allCombinations(run).flatMap(combo=>combo.clueIds));
   for(const [id,mark] of Object.entries(riskLabels(run).clues))if(mark.label==='confirmed')used.add(id);
+  for(const id of nameFoundIds(run))used.add(id);
   return used;
 }
 export const linkingTierFor=run=>{const used=usedClueIds(run);return clue=>used.has(clue.id)?'A':linkingTierOf(clue);};

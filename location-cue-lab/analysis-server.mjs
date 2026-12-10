@@ -4,14 +4,23 @@
 // deployment design.
 //   POST   /api/inspections        multipart `photo`; X-Analysis-Api-Key, Idempotency-Key (UUID, becomes
 //                                  the inspection id), X-Analysis-Consent: true          -> 202
+//                                  optional `latitude`, `longitude` (decimal degrees): where the photo
+//                                  was taken, for the name search below. Held in memory until that step
+//                                  has run; never written to the record or the log, never sent anywhere.
 //   GET    /api/inspections/{id}   X-Analysis-Api-Key                                    -> 200
 //   DELETE /api/inspections/{id}   X-Analysis-Api-Key (a missing record is already deleted) -> 204
 //   GET    /api/health             no key; says the process is up, nothing about models or keys
 // One photo goes through: Detector clues -> rule sheet (unit and risk per clue, combinations) ->
-// regions (PaddleOCR, Grounding DINO, text recheck, pointing) -> masks. Clues are not classified
+// name search -> regions (PaddleOCR, Grounding DINO, text recheck, pointing) -> masks.
+// Name search (lib/paper-names.mjs, 2026-12-09): a name the sheet reads below high is typed into the
+// NAVER place search; when the first result is within 1 km of where the photo was taken, the clue is
+// high. Only the name's text goes out. Without a position or without the search keys nothing is
+// typed and the clues keep the sheet's reading. Clues are not classified
 // into the mined taxonomy: the rule sheet decides the risk, and that saves a model call.
 // Beside the region steps: the card wording of the clues the app lists (a noun phrase and one line of
 // reason per medium or high clue, one text call; in the response as riskFactors[].display).
+// Then, with the inspection already reported as completed: evidence (the clues as records another
+// photo of the place can be matched against; the cumulative analysis of several photos reads them).
 // Records live under <data>/service/paper, apart from the research records under <data>/paper.
 // The model is Claude through the Anthropic API (lib/paper-claude.mjs): ANTHROPIC_API_KEY,
 // ANALYSIS_MODEL (default claude-fable-5-2), ANALYSIS_EFFORT (default medium).
@@ -22,6 +31,11 @@
 //   ANALYSIS_API_HOSTS      further Host headers to accept, comma-separated (loopback always is)
 //   ANALYSIS_DATA_DIR       default <CUE_DATA_DIR or private-data>/service
 //   ANALYSIS_INCLUDE_MASKS  'false' leaves the masks out of responses and skips Segment Anything
+//   ANALYSIS_EVIDENCE       'false' skips the evidence step (the cumulative score service then adds it
+//                           to a record when it first needs it)
+//   ANALYSIS_NAME_SEARCH    'false' skips the name search. It needs NAVER_APIHUB_CLIENT_ID and
+//                           NAVER_APIHUB_CLIENT_SECRET (the local search API), and a position in the request
+//   ANALYSIS_NAME_RADIUS_M  how near the first result must be, default 1000
 //   ANALYSIS_DISPLAY        'false' skips the card wording (riskFactors[].display is then null and the
 //                           app shows the rule sheet's row and the clue's sentences, as before 2026-12-08)
 import http from 'node:http';
@@ -31,13 +45,16 @@ import { fileURLToPath } from 'node:url';
 import { dataDir } from './lib/config.mjs';
 import { prepareImage,realAdapters,sha } from './lib/adapters.mjs';
 import { PaperStore } from './lib/paper-store.mjs';
-import { paperLlm,paperStages,regionStage,ruleStage,displayStage } from './lib/paper-llm.mjs';
-import { extractImage,linkRunRegions,recheckRunText,relinkRunUnreadQuotes,pointRunClues,judgeRunRules,wordRunClues,applyRunDisplay } from './lib/paper-runner.mjs';
+import { paperLlm,paperStages,regionStage,ruleStage,evidenceStage,displayStage } from './lib/paper-llm.mjs';
+import { extractImage,linkRunRegions,recheckRunText,relinkRunUnreadQuotes,pointRunClues,judgeRunRules,normalizeRunEvidence,wordRunClues,applyRunDisplay,toolCopy } from './lib/paper-runner.mjs';
 import { currentDisplay } from './lib/paper-display.mjs';
+import { startToolWorkers } from './lib/tool-workers.mjs';
 import { linkingTierFor } from './lib/paper-rules.mjs';
+import { searchRunNames,nameSearchCounts,NAME_RADIUS_M } from './lib/paper-names.mjs';
+import { naverPlaceSearch } from './lib/paper-score.mjs';
 import { TIERED_POLICY,tierForLinking } from './lib/paper-risk-tiers.mjs';
 import { maskRunRegions } from './lib/paper-masks.mjs';
-import { toInspection } from './lib/paper-inspection.mjs';
+import { toInspection,mainRegion } from './lib/paper-inspection.mjs';
 import { claudeLlm,claudeStages } from './lib/paper-claude.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -47,7 +64,7 @@ const MAX_IMAGE_BYTES=10*1024*1024,MAX_WAITING=20;
 // can be told to be unconfigured before a request is made.
 export function modelProvider(env=process.env){
   const name=(env.ANALYSIS_LLM||'claude').trim().toLowerCase();
-  if(name==='openai')return {name,llm:paperLlm,stages:()=>({paper:paperStages(env),rules:ruleStage(env),regions:regionStage(env),display:displayStage(env)}),configured:()=>Boolean(env.OPENAI_API_KEY&&(env.OPENAI_MODEL||'').trim())};
+  if(name==='openai')return {name,llm:paperLlm,stages:()=>({paper:paperStages(env),rules:ruleStage(env),regions:regionStage(env),evidence:evidenceStage(env),display:displayStage(env)}),configured:()=>Boolean(env.OPENAI_API_KEY&&(env.OPENAI_MODEL||'').trim())};
   if(name!=='claude')throw new Error('INVALID_ANALYSIS_LLM');
   return {name,llm:claudeLlm({env}),stages:()=>claudeStages(env),configured:()=>true};
 }
@@ -60,10 +77,17 @@ export function modelProvider(env=process.env){
 const elapsed=service=>{const at=value=>Date.parse(value??''),seconds=(from,to)=>Number.isFinite(to-from)?{value:Math.round((to-from)/100)/10}:null;
   const waited=seconds(at(service?.receivedAt),at(service?.startedAt)),total=seconds(at(service?.startedAt),at(service?.finishedAt));
   return {...(waited?{waitedSeconds:waited.value}:{}),...(total?{totalSeconds:total.value}:{})};};
+// Where the one box of each clue came from (the box the response carries: paper-inspection.mjs
+// mainRegion), counted by its source: paddleocr, paddleocr_recheck and grounding_dino are a tool's
+// finding; model_hint and model_point are the model's own box, given where the tools found nothing
+// and confirmed by no tool; none is a clue without a box. Counts only, so the log of a run of photos
+// says how many boxes a tool found and how many are the model's.
+export const boxSources=run=>(run.clues||[]).reduce((counts,clue)=>{const source=mainRegion(clue)?.source??'none';counts[source]=(counts[source]??0)+1;return counts;},{});
 // cancelled: asked before every model and tool call and between steps. Once it says yes, nothing more
 // is started and the record ends as failed with service:CANCELLED; what the steps had saved is kept.
 const STOPPED=Symbol('cancelled');
-export async function analyzeRun({store,id,stages,llm,tools,masks=true,display=false,onStep=()=>{},cancelled=()=>false}){
+// names: {search,radiusM} or null (no name search). position: () => {latitude,longitude} or null.
+export async function analyzeRun({store,id,stages,llm,tools,masks=true,evidence=false,display=false,names=null,position=()=>null,onStep=()=>{},cancelled=()=>false}){
   let run=store.getRun(id);
   if(!run)return null;
   const finish=state=>{run.service={...run.service,state,finishedAt:new Date().toISOString()};return store.saveRun(run);};
@@ -80,6 +104,19 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,display=f
   let spent={};
   const clock=(part,call)=>call&&(async(...args)=>{if(cancelled())throw STOPPED;const started=Date.now();try{return await call(...args);}finally{const now=spent[part]??={calls:0,ms:0};now.calls++;now.ms+=Date.now()-started;}});
   const tenths=ms=>Math.round(ms/100)/10;
+  // OCR needs only the photo, so it is started now and runs while the model extracts and judges the
+  // clues (2026-12-03: it used to start after them and was 18-33 s of every photo). The region step asks
+  // for the same bytes (the tool copy of the photo) and gets this reading; any other reading, such as the
+  // text recheck of a cut-out, is a call of its own. What is read and how is unchanged. A photo that ends
+  // without clues has been read for nothing.
+  let early=null;
+  if(!run.regions&&tools.ocr&&!cancelled()){
+    const readPhoto=tools.ocr,began=Date.now();
+    early={seconds:null,sha:null,result:toolCopy(store.image(id)).then(tool=>{early.sha=sha(tool.bytes);return readPhoto(tool.bytes);}).finally(()=>{early.seconds=tenths(Date.now()-began);})};
+    early.result.catch(()=>{});   // a failure is reported by the region step, when it asks for the reading
+    const direct=tools.ocr;
+    tools={...tools,ocr:async bytes=>{if(early.sha===null)await early.result.catch(()=>{});return early.sha===sha(bytes)?early.result:direct(bytes);}};
+  }
   const alongside=llm;
   llm=clock('model',llm);tools={...tools,ocr:clock('ocr',tools.ocr),detect:clock('detect',tools.detect),segment:clock('segment',tools.segment)};
   const timed=async(name,step)=>{if(cancelled())throw STOPPED;spent={};const started=Date.now();const result=await step();if(cancelled())throw STOPPED;run=result??run;run.service={...run.service,seconds:{...run.service?.seconds,[name]:tenths(Date.now()-started)}};store.saveRun(run);onStep(name,run,Object.fromEntries(Object.entries(spent).map(([part,now])=>[part,{calls:now.calls,seconds:tenths(now.ms)}])));};
@@ -88,6 +125,9 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,display=f
   if(!run.clues.length)return finish('completed');
   if(!run.rules)await timed('rules',()=>judgeRunRules({store,run,stage:stages.rules,llm}));
   if(!run.rules)return finish('failed');
+  // Names that lead to the place, before the wording and the regions: both follow the risk. A search
+  // that cannot be used leaves the sheet's reading and is not an error of the inspection.
+  if(names&&!run.nameSearch)await timed('names',()=>searchRunNames({store,run,position:position(),search:clock('search',names.search),radiusM:names.radiusM}));
   // The card wording needs only the judgement, so it is asked for now and collected after the masks:
   // it runs while the regions are looked for (2026-12-08). Its call is in no step's parts:
   // `displayAlongside` is how long it took, and the `display` step is what was left to wait for.
@@ -98,7 +138,12 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,display=f
   }
   const before=run.errors.length,ok=()=>run.errors.length===before;
   const ruleTier=linkingTierFor(run),tierOf=clue=>ruleTier(clue)??tierForLinking(clue);
-  if(!run.regions)await timed('regions',()=>linkRunRegions({store,run,stage:stages.regions,llm,ocr:tools.ocr,detect:tools.detect,policy:TIERED_POLICY,tierOf}));
+  if(!run.regions){
+    await timed('regions',()=>linkRunRegions({store,run,stage:stages.regions,llm,ocr:tools.ocr,detect:tools.detect,policy:TIERED_POLICY,tierOf}));
+    // How long the whole-photo OCR itself took, beside the steps it ran alongside. The "ocr" part of the
+    // region step is only what was left to wait for.
+    if(early?.seconds!==null&&early){run.service={...run.service,seconds:{...run.service.seconds,ocrAlongside:early.seconds}};store.saveRun(run);}
+  }
   // Quoted text the whole-photo OCR did not read: the model says where it is, that place is cut out,
   // enlarged and read once per clue (a reading is about 18 s; the four turns of the full recheck took
   // far longer for text that was then not read anyway). Not read: the clue gets the model's box, marked
@@ -114,14 +159,32 @@ export async function analyzeRun({store,id,stages,llm,tools,masks=true,display=f
     await timed('display',async()=>{const outcome=await wording.outcome;return applyRunDisplay({store,run,outcome});});
     run.service={...run.service,seconds:{...run.service.seconds,displayAlongside:wording.seconds}};
   }
-  return finish('completed');
+  run=finish('completed');
+  // Evidence, after the inspection is completed: whoever waits for the result has it already, and
+  // nothing of this step is in it. One text call (2026-12-07: added so that the cumulative analysis of
+  // several photos finds the records ready). The record stays completed whatever happens here: a
+  // failure is one more entry in its errors, and a cancel or a delete that arrives now is not undone
+  // (a record deleted meanwhile is not written back).
+  if(evidence&&!run.evidence){
+    const started=Date.now(),kept={saveRun:value=>store.getRun(id)?store.saveRun(value):value};
+    try{
+      const next=await normalizeRunEvidence({store:kept,run,stage:stages.evidence??stages.rules,llm});
+      next.service={...next.service,seconds:{...next.service?.seconds,evidence:tenths(Date.now()-started)}};
+      run=kept.saveRun(next);onStep('evidence',run,{});
+    }catch{}
+  }
+  return run;
   }
 }
 
 export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_DIR||resolve(dataDir,'service')),apiKey=(process.env.ANALYSIS_API_KEY||'').trim(),
-  provider=modelProvider(),llm=provider.llm,tools=realAdapters,stages=provider.stages,prepare=prepareImage,masks=process.env.ANALYSIS_INCLUDE_MASKS!=='false',display=process.env.ANALYSIS_DISPLAY!=='false',
+  provider=modelProvider(),llm=provider.llm,tools=realAdapters,stages=provider.stages,prepare=prepareImage,masks=process.env.ANALYSIS_INCLUDE_MASKS!=='false',evidence=process.env.ANALYSIS_EVIDENCE!=='false',display=process.env.ANALYSIS_DISPLAY!=='false',
+  names=process.env.ANALYSIS_NAME_SEARCH==='false'?null:{search:naverPlaceSearch,radiusM:Number(process.env.ANALYSIS_NAME_RADIUS_M)>0?Number(process.env.ANALYSIS_NAME_RADIUS_M):NAME_RADIUS_M},
   requireConfiguration=true,allowedHosts=(process.env.ANALYSIS_API_HOSTS||'').split(',').map(value=>value.trim().toLowerCase()).filter(Boolean),log=()=>{}}={}){
   const store=new PaperStore(directory),waiting=[],deleted=new Set(),cancelled=new Set();
+  // Where each waiting photo was taken, as the request said. In memory only, and only until the photo
+  // has been analyzed: a record a restart interrupted goes on without its name search.
+  const positions=new Map();
   // The record being analyzed stops: no further call is started, and a tool process that is running
   // (OCR, detector, segmenter) is ended. A model call already sent finishes and its answer is dropped.
   const stopRunning=id=>{cancelled.add(id);tools.stop?.();};
@@ -135,8 +198,9 @@ export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_D
       while(!closing&&waiting.length){
         const id=waiting.shift();
         try{
-          const run=await analyzeRun({store,id,stages:stages(),llm,tools,masks,display,cancelled:()=>cancelled.has(id),onStep:(name,now,parts)=>log({inspectionId:id,step:name,seconds:now.service.seconds[name],...(Object.keys(parts).length?{parts}:{})})});
-          if(run)log({inspectionId:id,state:run.service.state,clues:run.clues.length,errors:run.errors.map(entry=>`${entry.stage}:${entry.code}`),...elapsed(run.service)});
+          const run=await analyzeRun({store,id,stages:stages(),llm,tools,masks,evidence,display,names,position:()=>positions.get(id)??null,cancelled:()=>cancelled.has(id),
+            onStep:(name,now,parts)=>log({inspectionId:id,step:name,seconds:now.service.seconds[name],...(Object.keys(parts).length?{parts}:{}),...(name==='names'?{names:nameSearchCounts(now)}:{})})});
+          if(run)log({inspectionId:id,state:run.service.state,clues:run.clues.length,boxes:boxSources(run),errors:run.errors.map(entry=>`${entry.stage}:${entry.code}`),...elapsed(run.service)});
         }catch{
           // A step threw instead of recording its error. Only the fact is kept: no provider text.
           const run=store.getRun(id);
@@ -145,7 +209,7 @@ export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_D
         }
         // Deleted while it was running: the steps saved the record again.
         if(deleted.delete(id))store.deleteRun(id);
-        cancelled.delete(id);
+        cancelled.delete(id);positions.delete(id);
       }
     }finally{working=false;}
   }
@@ -167,9 +231,13 @@ export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_D
     const type=req.headers['content-type']||'';
     if(!type.startsWith('multipart/form-data'))throw refuse(415,'사진 업로드 요청 형식이 올바르지 않습니다.');
     const raw=await body(req,MAX_IMAGE_BYTES+128_000);
-    let photo;
-    try{photo=(await new Request('http://local/',{method:'POST',headers:{'content-type':type},body:raw}).formData()).get('photo');}
+    let photo,form;
+    try{form=await new Request('http://local/',{method:'POST',headers:{'content-type':type},body:raw}).formData();photo=form.get('photo');}
     catch{throw refuse(400,'사진 업로드 요청을 읽지 못했습니다.');}
+    // Both or neither, and inside the globe: a position that cannot be one is refused, not guessed at.
+    const degree=name=>{const value=form.get(name);return value===null||value===''?null:typeof value==='string'&&/^-?\d{1,3}(\.\d+)?$/.test(value.trim())?Number(value):NaN;};
+    const latitude=degree('latitude'),longitude=degree('longitude');
+    if((latitude===null)!==(longitude===null)||Number.isNaN(latitude)||Number.isNaN(longitude)||Math.abs(latitude??0)>90||Math.abs(longitude??0)>180)throw refuse(400,'사진 위치 형식이 올바르지 않습니다.');
     if(!photo||typeof photo==='string'||photo.size<1)throw refuse(400,'분석할 사진을 첨부해 주세요.');
     if(photo.size>MAX_IMAGE_BYTES)throw refuse(413,'사진은 10MB 이하여야 합니다.');
     const bytes=Buffer.from(await photo.arrayBuffer()),originalSha256=sha(bytes);
@@ -186,7 +254,9 @@ export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_D
     catch(error){throw error?.message==='IMAGE_TOO_LARGE'?refuse(413,'사진은 10MB 이하여야 합니다.'):refuse(415,'JPEG, PNG 또는 WebP 사진만 분석할 수 있습니다.');}
     const run=store.createRun(prepared.image,prepared.bytes,settings.paper,key);
     run.service={state:'queued',originalSha256,receivedAt:new Date().toISOString()};
-    store.saveRun(run);deleted.delete(key);waiting.push(key);void pump();
+    store.saveRun(run);deleted.delete(key);
+    if(latitude!==null)positions.set(key,{latitude,longitude});
+    waiting.push(key);void pump();
     return run;
   }
   const server=http.createServer(async(req,res)=>{
@@ -210,7 +280,7 @@ export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_D
         if(!run)throw refuse(404,'분석 작업을 찾을 수 없습니다.');
         const index=waiting.indexOf(id);
         if(index>=0){
-          waiting.splice(index,1);
+          waiting.splice(index,1);positions.delete(id);
           run.service={...run.service,state:'failed',finishedAt:new Date().toISOString()};run.errors.push({stage:'service',code:'CANCELLED',at:new Date().toISOString()});
           store.saveRun(run);log({inspectionId:id,state:'failed',errors:['service:CANCELLED']});
         }else if(stateOf(run)==='processing')stopRunning(id);
@@ -228,7 +298,7 @@ export function createAnalysisApp({directory=resolve(process.env.ANALYSIS_DATA_D
       }
       if(req.method==='DELETE'){
         const index=waiting.indexOf(id);
-        if(index>=0)waiting.splice(index,1);
+        if(index>=0){waiting.splice(index,1);positions.delete(id);}
         // A record being analyzed is deleted again when its steps end (they save it as they go).
         else if(store.getRun(id)?.service?.state==='processing'){deleted.add(id);stopRunning(id);}
         store.deleteRun(id);
@@ -248,6 +318,9 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const port=Number(process.env.ANALYSIS_PORT||3001),host=process.env.ANALYSIS_BIND_HOST||'127.0.0.1';
   // Short codes and timings only: no photo, key or model text is logged.
   const app=createAnalysisApp({log:entry=>console.log(JSON.stringify({at:new Date().toISOString(),...entry}))});
+  // OCR, the detector and the segmenter stay loaded between photos (ANALYSIS_RESIDENT_TOOLS=false: a new
+  // process per call, as before). Until a worker is ready, and if one ends, calls go the old way.
+  if(process.env.ANALYSIS_RESIDENT_TOOLS!=='false')void startToolWorkers({log:entry=>console.log(JSON.stringify({at:new Date().toISOString(),...entry}))});
   if(!process.env.ANALYSIS_API_KEY)console.error('ANALYSIS_API_KEY is not set: every inspection request will be refused (503).');
   const provider=modelProvider();
   if(provider.name==='claude'&&!process.env.ANTHROPIC_API_KEY&&!process.env.ANTHROPIC_AUTH_TOKEN)console.error('ANTHROPIC_API_KEY is not set: inspections will fail at the first model step unless the SDK finds another credential.');

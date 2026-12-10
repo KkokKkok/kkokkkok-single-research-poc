@@ -21,7 +21,7 @@ test('a finished record becomes a completed inspection the backend and the app c
   const out=toInspection(run());
   assert.equal(out.inspectionId,'3d435cc9-bbab-4673-9517-21dd69bfc902');
   assert.equal(out.status,'completed');
-  assert.deepEqual(out.riskSummary,{score:null,level:'high'});
+  assert.deepEqual(out.riskSummary,{score:null,level:'high'});   // a grade, no number: the combination narrows to one point
   assert.deepEqual(out.pipelineStages,{visualObservation:'completed',ocr:'completed',objectDetection:'completed'});
   assert.deepEqual(out.riskFactors.map(factor=>[factor.id,factor.type,factor.modelRisk,factor.unit]),
     [['clue-0','text','medium','few'],['clue-1','building','low','city'],['clue-2','building','medium','few'],['clue-3','object','low','country']]);
@@ -69,4 +69,14 @@ test('status follows the steps, and an unjudged clue has no risk',()=>{
   assert.ok(failed.error.message);
   assert.equal(failed.pipelineStages.ocr,'failed');
   assert.equal(inspectionStatus({...run(),clues:[],rules:undefined,regions:undefined}),'completed');
+});
+
+test('the photo is graded, not scored: the highest risk among its clues and its combinations',()=>{
+  const clue=(id,unit)=>({id,category:'c',detail:'d',textTargets:[],rule:rule('other',unit),regions:[]});
+  const graded=(clues,combinations=[])=>toInspection({...run(),clues,rules:{version:'v',combinations}}).riskSummary;
+  assert.deepEqual(graded([clue('clue-0','point'),clue('clue-1','country')]),{score:null,level:'high'});
+  assert.deepEqual(graded([clue('clue-0','few'),clue('clue-1','city')]),{score:null,level:'medium'});
+  assert.deepEqual(graded([clue('clue-0','city'),clue('clue-1','country')]),{score:null,level:'low'});
+  // A combination counts as it was graded, also one outside the rule sheet's table.
+  assert.deepEqual(graded([clue('clue-0','few'),clue('clue-1','city')],[{id:'combo-0',type:'other',clueIds:['clue-0','clue-1'],unit:'point',risk:'high',reason:'r'}]),{score:null,level:'high'});
 });

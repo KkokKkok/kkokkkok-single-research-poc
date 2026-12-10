@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync,rmSync } from 'node:fs';
+import { mkdtempSync,rmSync,readdirSync,readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -36,10 +36,11 @@ const tools={
 };
 async function withApp(options,body){
   const directory=mkdtempSync(resolve(tmpdir(),'analysis-server-test-'));
-  const app=createAnalysisApp({directory,apiKey:KEY,stages,tools,requireConfiguration:false,masks:true,display:false,allowedHosts:[],...options});
+  const app=createAnalysisApp({directory,apiKey:KEY,stages,tools,requireConfiguration:false,masks:true,evidence:false,display:false,allowedHosts:[],...options});
   await new Promise(done=>app.server.listen(0,'127.0.0.1',done));
   const base=`http://127.0.0.1:${app.server.address().port}`;
-  const send=(bytes,key,headers={})=>{const form=new FormData();form.append('photo',new Blob([bytes],{type:'image/jpeg'}),'photo.jpg');form.append('locationRole','capture');
+  const send=(bytes,key,headers={},fields={})=>{const form=new FormData();form.append('photo',new Blob([bytes],{type:'image/jpeg'}),'photo.jpg');form.append('locationRole','capture');
+    for(const [name,value] of Object.entries(fields))form.append(name,value);
     return fetch(`${base}/api/inspections`,{method:'POST',headers:{'X-Analysis-Api-Key':KEY,'Idempotency-Key':key,'X-Analysis-Consent':'true',...headers},body:form});};
   const read=id=>fetch(`${base}/api/inspections/${id}`,{headers:{'X-Analysis-Api-Key':KEY}});
   const settled=async id=>{for(let i=0;i<200;i++){const value=await (await read(id)).json();if(['completed','failed'].includes(value.status))return value;await new Promise(done=>setTimeout(done,20));}throw new Error('not settled');};
@@ -58,7 +59,7 @@ test('a photo sent the way the backend sends it comes back as a completed inspec
     const done=await settled(key);
     assert.equal(done.status,'completed');
     assert.equal(done.inspectionId,key);
-    assert.deepEqual(done.riskSummary,{score:null,level:'high'});
+    assert.deepEqual(done.riskSummary,{score:null,level:'high'});   // a grade, no number
     assert.deepEqual(done.pipelineStages,{visualObservation:'completed',ocr:'completed',objectDetection:'completed'});
     assert.deepEqual(done.riskFactors.map(factor=>[factor.id,factor.type,factor.modelRisk,factor.bbox,factor.coordinateSpace]),
       [['clue-0','text','medium',[0.1,0.2,0.3,0.25],'analysis-normalized'],['clue-1','building','medium',[0.5,0.5,0.8,0.9],'analysis-normalized']]);
@@ -159,8 +160,10 @@ test('the log says where each step spent its time and how long the whole analysi
     const last=entries.find(entry=>entry.state);
     assert.equal(last.state,'completed');
     assert.ok(last.totalSeconds>=0&&last.waitedSeconds>=0);
-    // Times only: nothing of the photo or the model's answers is logged.
-    assert.deepEqual(Object.keys(last).sort(),['clues','errors','inspectionId','state','totalSeconds','waitedSeconds']);
+    // Which source each clue's box has: the quoted sign was read by OCR, the gate boxed by the detector.
+    assert.deepEqual(last.boxes,{paddleocr:1,grounding_dino:1});
+    // Times and counts only: nothing of the photo or the model's answers is logged.
+    assert.deepEqual(Object.keys(last).sort(),['boxes','clues','errors','inspectionId','state','totalSeconds','waitedSeconds']);
   });
 });
 
@@ -224,5 +227,78 @@ test('the card wording is asked for beside the region steps and is in the comple
     for(let i=0;i<100&&!failures.some(entry=>entry.state);i++)await new Promise(done=>setTimeout(done,10));
     assert.deepEqual(failures.find(entry=>entry.state).errors,['display:DISPLAY_ANSWER_INVALID']);
     assert.deepEqual(failing.calls.filter(step=>step==='display').length,2);
+  });
+});
+
+test('evidence is added after the inspection is completed, and a record deleted meanwhile stays deleted',async()=>{
+  const evidenceAnswer=JSON.stringify({evidence:[{subject:'shop_sign',aspect:'text',text:'CAFE ONE',textComplete:true,clueIds:['clue-0']},{subject:'gate',aspect:'appearance',color:['red'],material:[],clueIds:['clue-1']}],skipped:[]});
+  // The evidence call waits until the test lets it answer.
+  const gated=()=>{const base=fakeLlm();let release;const open=new Promise(done=>{release=done;});let asked=0;
+    const llm=async request=>{if(!request.text.includes('Rewrite them as evidence records'))return base(request);asked++;assert.equal(request.imageBytes??null,null);await open;return {text:evidenceAnswer,raw:{responseId:'r-evidence',usage:null}};};
+    return {llm,release,asked:()=>asked};};
+  const until=async check=>{for(let i=0;i<200;i++){if(check())return;await new Promise(done=>setTimeout(done,20));}throw new Error('did not happen');};
+  const first=gated();
+  await withApp({llm:first.llm,evidence:true},async({send,settled,app})=>{
+    const key=randomUUID();await send(await photo(),key);
+    // Completed while the evidence call is still unanswered.
+    assert.equal((await settled(key)).status,'completed');
+    await until(()=>first.asked()===1);
+    assert.equal(app.store.getRun(key).evidence,undefined);
+    first.release();
+    await until(()=>app.store.getRun(key).evidence);
+    const run=app.store.getRun(key);
+    assert.deepEqual(run.evidence.map(item=>[item.key,item.clueIds]),[['text|CAFEONE',['clue-0']],[run.evidence[1].key,['clue-1']]]);
+    assert.equal(run.service.state,'completed');
+    assert.equal(typeof run.service.seconds.evidence,'number');
+  });
+  const second=gated();
+  await withApp({llm:second.llm,evidence:true},async({send,settled,base,app})=>{
+    const key=randomUUID();await send(await photo(),key);
+    await settled(key);await until(()=>second.asked()===1);
+    assert.equal((await fetch(`${base}/api/inspections/${key}`,{method:'DELETE',headers:{'X-Analysis-Api-Key':KEY}})).status,204);
+    second.release();
+    await new Promise(done=>setTimeout(done,100));
+    assert.equal(app.store.listRuns().length,0);
+  });
+});
+
+// Synthetic position and a synthetic map: the sign's name is 400 m from where the photo was taken.
+test('a name the map shows near the photo is high in the inspection, and the position is kept nowhere',async()=>{
+  const entries=[],asked=[];
+  const search=async query=>{asked.push(query);return query==='CAFE ONE'?{status:'resolved',total:1,places:[{title:'x',category:'',latitude:10.0036,longitude:20}]}:{status:'no_result',total:0,places:[]};};
+  await withApp({llm:fakeLlm(),display:true,names:{search,radiusM:1000},log:entry=>entries.push(entry)},async({send,settled,directory})=>{
+    const key=randomUUID(),done=await (async()=>{assert.equal((await send(await photo(),key,{}, {latitude:'10.0000000',longitude:'20.0000000'})).status,202);return settled(key);})();
+    assert.deepEqual(asked,['CAFE ONE']);
+    const sign=done.riskFactors.find(factor=>factor.id==='clue-0'),gate=done.riskFactors.find(factor=>factor.id==='clue-1');
+    assert.equal(sign.modelRisk,'high');assert.deepEqual(sign.raised,{from:'medium',by:'name_search'});assert.equal(sign.unit,'few');
+    assert.match(sign.description,/지도에서 이 이름을 찾으면/);assert.match(sign.display.reason,/지도에서 이 이름을 찾으면/);
+    assert.equal(gate.modelRisk,'medium');assert.equal(gate.raised,undefined);
+    for(let i=0;i<100&&!entries.some(entry=>entry.state);i++)await new Promise(done=>setTimeout(done,10));
+    const step=entries.find(entry=>entry.step==='names');
+    assert.deepEqual(step.names,{status:'done',tried:1,found:1,searches:1});assert.equal(step.parts.search.calls,1);
+    // Neither the record nor the log holds the position.
+    const files=readdirSync(directory,{recursive:true}).filter(name=>String(name).endsWith('.json')).map(name=>readFileSync(resolve(directory,String(name)),'utf8'));
+    assert.ok(files.length>0);
+    for(const text of [...files,JSON.stringify(entries),JSON.stringify(done)])assert.ok(!/10\.00|20\.00|latitude|longitude/.test(text));
+  });
+});
+
+test('without a position the name keeps the sheet reading, and a position that cannot be one is refused',async()=>{
+  const asked=[],search=async query=>{asked.push(query);return {status:'no_result',total:0,places:[]};};
+  await withApp({llm:fakeLlm(),names:{search,radiusM:1000}},async({send,settled,app})=>{
+    const key=randomUUID();
+    await send(await photo(),key);
+    const done=await settled(key);
+    assert.equal(done.riskFactors.find(factor=>factor.id==='clue-0').modelRisk,'medium');
+    assert.deepEqual(asked,[]);assert.equal(app.store.getRun(key).nameSearch.status,'no_position');
+    for(const fields of [{latitude:'10.0'},{longitude:'20.0'},{latitude:'91',longitude:'20'},{latitude:'abc',longitude:'20'},{latitude:'10',longitude:'181'}])
+      assert.equal((await send(await photo('#101010'),randomUUID(),{},fields)).status,400);
+  });
+  // Turned off: the step does not run at all.
+  await withApp({llm:fakeLlm(),names:null},async({send,settled,app})=>{
+    const key=randomUUID();
+    await send(await photo(),key,{}, {latitude:'10.0',longitude:'20.0'});
+    await settled(key);
+    assert.equal(app.store.getRun(key).nameSearch,undefined);
   });
 });

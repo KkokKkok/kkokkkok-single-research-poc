@@ -52,7 +52,7 @@ export function claudeSettings(env=process.env){
 export function claudeStages(env=process.env){
   const {model,effort}=claudeSettings(env),base={OPENAI_MODEL:model};
   const mark=stage=>({...stage,reasoningEffort:effort,maxOutputTokens:CLAUDE_MAX_TOKENS,transport:CLAUDE_TRANSPORT,...(stage.paperModel?{matchesPaper:false}:{})});
-  return {detectorPrompt:CLAUDE_DETECTOR_PROMPT,paper:Object.fromEntries(Object.entries(paperStages(base)).map(([name,stage])=>[name,mark(stage)])),rules:mark(ruleStage(base)),regions:mark(regionStage(base)),display:mark(displayStage(base))};
+  return {detectorPrompt:CLAUDE_DETECTOR_PROMPT,paper:Object.fromEntries(Object.entries(paperStages(base)).map(([name,stage])=>[name,mark(stage)])),rules:mark(ruleStage(base)),regions:mark(regionStage(base)),evidence:mark(evidenceStage(base)),display:mark(displayStage(base))};
 }
 
 // One user message: the image (when there is one), then the prompt.

@@ -49,7 +49,11 @@ cd "C:\KKokKKok\KkokKkok-Research-PoC\location-cue-lab"
    | `ANALYSIS_EFFORT` | `medium` | `low`~`max` |
    | `ANALYSIS_PORT` | `3001` | |
    | `ANALYSIS_INCLUDE_MASKS` | `true` | `false`면 마스크 단계와 응답의 마스크를 뺍니다 |
+   | `ANALYSIS_EVIDENCE` | `true` | 검사가 완료로 보고된 뒤 단서를 증거 기록으로 정리합니다(글만 보는 호출 1회, 누적 분석이 읽음). `false`면 건너뛰고, 누적 점수 서버가 처음 필요할 때 채웁니다 |
    | `ANALYSIS_DISPLAY` | `true` | 앱의 단서 카드에 띄울 명사형 문구(`riskFactors[].display`: 무엇인지 + 근거 한 줄)를 만듭니다. 주의·높음 단서가 있는 사진마다 글만 보는 호출 1회이고, 영역을 찾는 동안 함께 돕니다. `false`면 건너뛰고 앱은 예전처럼 규칙 문구와 단서 문장을 보여 줍니다 |
+   | `ANALYSIS_NAME_SEARCH` | `true` | 규칙표가 높음 미만으로 매긴 이름(고유 식별자 단서의 인용 글자)을 NAVER 장소 검색에 넣어, 맨 위 결과가 사진 촬영 위치에서 1km 안이면 그 단서를 높음으로 올립니다(`lib/paper-names.mjs`, `riskFactors[].raised.by: name_search`). 이름 글자만 내보냅니다. `NAVER_APIHUB_CLIENT_ID`·`NAVER_APIHUB_CLIENT_SECRET`와 요청의 `latitude`·`longitude`가 있어야 하고, 없으면 검색하지 않고 규칙표 등급 그대로입니다. 사진당 검색 최대 12회 |
+   | `ANALYSIS_NAME_RADIUS_M` | `1000` | 맨 위 결과가 촬영 위치에서 이 거리 안이면 "장소가 나왔다"로 봅니다 |
+   | `ANALYSIS_RESIDENT_TOOLS` | `true` | OCR·검출기·마스크 모델을 서버가 띄워 두고 재사용합니다(`lib/tool-workers.mjs`). `false`면 호출마다 새 프로세스를 띄웁니다. 결과는 같고 시간만 다릅니다 |
    | `ANALYSIS_LLM` | `claude` | `openai`면 연구용 CLI의 OpenAI 경로를 씁니다 |
    | `ANALYSIS_BIND_HOST`, `ANALYSIS_API_HOSTS` | `127.0.0.1`, 없음 | 다른 컴퓨터·컨테이너에서 호출받을 때만 설정합니다. `ANALYSIS_API_HOSTS`에 없는 Host 헤더는 403입니다 |
 
@@ -99,12 +103,28 @@ cd "C:\KKokKKok\KkokKkok-Research-PoC\location-cue-lab"
 앱에서 달라지는 점 (예전 런타임 대비):
 
 - 단서 목록에 규칙으로 판정한 단서만 나옵니다. 위험도 없이 따로 나오던 OCR 줄·탐지 객체 항목은 없습니다(`visualObservations`가 빈 배열).
-- 단서 제목은 규칙의 세부 상황, 설명은 모델이 쓴 한국어 문장, 판단 근거는 규칙 판정의 근거입니다. 위험 점수는 없습니다(`riskSummary.score`가 `null`).
+- 단서 제목은 규칙의 세부 상황, 설명은 모델이 쓴 한국어 문장, 판단 근거는 규칙 판정의 근거입니다. 사진의 판정은 숫자가 아니라 등급입니다(`riskSummary.level`: `high`·`medium`·`low`, `riskSummary.score`는 항상 `null`). 사진 안에서 가장 좁게 좁혀지는 단서나 조합 하나로 정합니다: 지점 하나면 높음, 몇 곳·동네면 중간, 그보다 넓으면 낮음. 단위에서 계산한 점수(100·60·20·0)는 같은 사진이 실행마다 100과 60으로 달라져 쓰지 않습니다(2026-12-04). 등급도 완전히 고정되지는 않습니다: 사진 20장을 3~4회씩 다시 분석했을 때 18장은 매번 같은 등급이었고, 2장은 높음과 중간 사이에서 달라졌습니다(claude-fable-5-2, medium, 2026-12-04).
 - 영역이 없는 단서(`bbox: null`)는 앱에 보이지만 보호 편집 대상으로 고르면 백엔드가 409를 돌려줍니다.
 - 응답에 새 필드가 있습니다: 단서별 `unit`·`unitLabel`·`ruleClass`·`regions`(폴리곤·마스크), 그리고 `combinations`(단서 조합 판정). 백엔드는 그대로 통과시키고, 앱은 아직 읽지 않습니다.
 - 사진 한 장에 3~5분이 걸립니다(2026-11-17, 이 PC: 189초와 268초). 앱은 5분까지 기다리고 서버는 한 장씩 처리하므로, 여러 장을 한꺼번에 분석하면 시간 초과가 납니다.
 
 2026-11-17에 확인한 범위: 백엔드를 거쳐 사진 업로드 → 분석 요청 → 결과 조회 → 모의 보호 편집까지. 같은 날 USB로 연결한 휴대폰의 앱에서 사진 두 장을 분석해 이 서버가 처리한 것을 로그로 확인했습니다(114초, 175초). 앱 결과 화면은 위험도가 주의·높음인 단서만 세므로, 단서가 전부 낮음이면 "발견한 단서 0개"로 보입니다.
+
+**단독분석 평가 (시간, 단서 추출 정확도, 상자 정확도)**
+
+사진 묶음을 앱의 분석 서버와 같은 단계(`analysis-server.mjs`의 `analyzeRun`)로 한 장씩 분석하고, 걸린 시간과 사람이 매긴 정확도를 한 페이지에서 봅니다. `run`은 Claude API를 호출하므로 비용이 발생합니다.
+
+```powershell
+node scripts/solo-eval.mjs run 'C:\path\사진폴더' --name 아이     # 이미 분석한 사진은 다시 보내지 않음
+node scripts/solo-eval.mjs viewer --name 아이                    # 저장된 기록으로 페이지만 다시 씀
+node scripts/solo-eval.mjs report --name 아이                    # 시간과 지금까지의 검토 집계
+node scripts/viewer-server.mjs --port 4174 --dir private-data/solo-eval/아이/viewer --reviews private-data/solo-eval/아이/reviews.json
+```
+
+- 기록은 `private-data/solo-eval/<이름>/`에 따로 쌓입니다(연구 기록, 앱 기록과 섞이지 않음).
+- 시간은 사진 한 장의 시작부터 끝까지이고, 단계별 시간과 그 안에서 모델·OCR·검출기·마스크가 쓴 시간이 함께 남습니다.
+- 페이지는 모든 단서에 두 가지를 묻습니다. 단서 추출(실제로 사진에 있고 내용이 맞는가)과 상자 위치입니다. 상자가 없는 단서에는 상자가 있어야 했는지를 묻고, 사진마다 분석이 놓친 단서 수를 적습니다.
+- "평가 요약"에 사진별 시간 표와 정확도가 나옵니다. 정확도는 사람이 답한 만큼만 계산됩니다.
 
 **논문에서 가져온 것과 추가한 것**
 
