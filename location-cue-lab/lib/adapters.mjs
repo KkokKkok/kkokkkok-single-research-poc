@@ -33,7 +33,7 @@ async function runWorker(url,kind,input,extraEnv,timeout){
   const started=Date.now();let detail={reason:'worker_unreachable'};
   try{
     const settings=Object.fromEntries(Object.entries(extraEnv).filter(([name])=>name.startsWith('KKOK_OCR_')));
-    const body=kind==='ocr'?JSON.stringify({image:input.toString('base64'),settings}):input;
+    const body=kind==='ocr'?JSON.stringify({image:input.toString('base64'),settings}):kind==='features'?JSON.stringify({image:input.toString('base64')}):input;
     const response=await fetch(`${url}/run`,{method:'POST',headers:{'Content-Type':'application/json'},body,signal:AbortSignal.timeout(timeout)});
     if(!response.ok){detail={reason:'worker_status',httpStatus:response.status};throw new Error();}
     detail={reason:'invalid_output'};
@@ -72,8 +72,20 @@ export function runPython(kind,script,input,extraEnv={},timeout=900000){
     child.stdin.end(input);
   });
 }
+// What features.py answers, as bytes: {version,model,width,height,count,dim,keypoints,descriptors}, the
+// last two Buffers of count x 2 and count x dim float32. Anything else is a failure.
+export function parseFeatures(answer){
+  const {version,model,width,height,count,dim}=answer??{};
+  if(typeof version!=='string'||typeof model!=='string'||![width,height,count,dim].every(Number.isInteger)||width<1||height<1||count<0||dim<0)throw new Error('FEATURES_INVALID');
+  const keypoints=Buffer.from(String(answer.keypoints),'base64'),descriptors=Buffer.from(String(answer.descriptors),'base64');
+  if(keypoints.length!==count*2*4||descriptors.length!==count*dim*4)throw new Error('FEATURES_INVALID');
+  return {version,model,width,height,count,dim,keypoints,descriptors};
+}
 export const realAdapters={
   stop:stopTools,
+  // Keypoints of the photo for comparing photos later (scripts/features.py). Its own Python environment:
+  // FEATURES_PYTHON, or a resident worker at FEATURES_URL.
+  async features(bytes){return parseFeatures(await runPython('features','features.py',bytes,{},120000));},
   async vlm({model,prompt,schema,name,content,onRaw}){
     if(!process.env.OPENAI_API_KEY||!model)throw new Error('OPENAI_NOT_CONFIGURED');
     const OpenAI=dependency('openai').default;const client=new OpenAI({apiKey:process.env.OPENAI_API_KEY,timeout:180000,maxRetries:0});

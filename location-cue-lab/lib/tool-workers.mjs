@@ -19,14 +19,16 @@ const post=async(url,body,timeout)=>{const response=await fetch(`${url}/run`,{me
 // One small request per model, so the first photo does not pay for loading it.
 const WARM_UP={
   ocr:async(url,image)=>post(url,{image},300000),
+  features:async(url,image)=>post(url,{image},300000),
   grounding:async(url,image)=>{await post(url,{image,queries:[{cueId:'warm',query:'object'}]},300000);await post(url,{image,boxes:[{id:'warm',bbox:[0.25,0.25,0.75,0.75]}],maskSide:64},300000);},
 };
 const children=new Set();
 let hooked=false;
 export const stopToolWorkers=()=>{for(const child of [...children])child.kill();};
 
-// Resolves when every worker is ready or has given up: {ocr:true|false, grounding:true|false}.
-export async function startToolWorkers({kinds=['ocr','grounding'],log=()=>{},warm=true}={}){
+// Resolves when every worker is ready or has given up: {ocr:true|false, grounding:true|false, ...}.
+// The features worker is started only where its Python is named (FEATURES_PYTHON): it is an optional tool.
+export async function startToolWorkers({kinds=['ocr','grounding',...(process.env.FEATURES_PYTHON?['features']:[])],log=()=>{},warm=true}={}){
   if(!hooked){hooked=true;process.on('exit',stopToolWorkers);}
   const image=(await sharp({create:{width:320,height:320,channels:3,background:{r:128,g:128,b:128}}}).jpeg().toBuffer()).toString('base64');
   const ready={};

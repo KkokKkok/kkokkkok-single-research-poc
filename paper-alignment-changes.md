@@ -4120,3 +4120,19 @@ Clues:
 - 근거 수치 (연구 사진 75장, 기록에 남은 OCR 줄, 받아 둔 검색으로 계산): 넣은 글자 280개, 검색 338회, 찾은 글자 19개. 찾은 줄에 연결된 단서 15개 중 13개(11장)는 규칙표가 이미 높음으로 매긴 것이라 장소 수가 붙습니다(1곳 5개, 5곳 이상 4개). 나머지 2개는 이름 검색도 찾은 단서입니다. **OCR 검색으로 새로 올라가는 단서는 이 75장에서는 없습니다.** 어느 단서에도 연결되지 않은 찾은 글자 2개는 기록에만 남고 화면에는 나오지 않습니다.
 - 검증: 전체 테스트 159개 통과(7개 추가: `tests/paper-ocr-names.test.mjs` 6개, `tests/analysis-server.test.mjs` 1개). 지도 검색은 가짜로 대신했습니다. 실제 서버로 사진 1장을 끝까지 돌려 보지는 않았고, 추가 시간도 재지 않았습니다.
 - 바뀐 파일: `location-cue-lab/lib/paper-ocr-names.mjs`(새 파일), `lib/paper-rules.mjs`, `lib/paper-inspection.mjs`, `analysis-server.mjs`, `README.md`, `.env.example`, `tests/paper-ocr-names.test.mjs`(새 파일), `tests/analysis-server.test.mjs`
+
+## 서비스: 사진의 특징점을 뽑아 저장 (2026-12-10, 사용자 요청, 브랜치 `feat/photo-features`)
+
+논문에 없는 단계입니다. 누적분석에서 GPS로 50m 안인 사진끼리 같은 자리인지 대조하려고, 대조에 쓸 값을 단독 분석 때 미리 만들어 둡니다. 대조 자체는 여기서 하지 않습니다(점수 서버의 일). 언어 모델은 쓰지 않습니다.
+
+- 이전: 분석 서버는 사진과 기록만 저장했습니다.
+- 이후: 사진을 받자마자 특징점을 뽑아 `paper/features/<id>.bin`에 저장합니다. OCR과 같은 자리에서 시작해 모델 단계와 같이 돕니다.
+- 방법: ALIKED(aliked-n16, kornia 구현, 기본 설정), 최대 2,048점, 긴 변 1,024로 줄인 저장 사진. 같은 자리 기준값(34점)을 잰 연구 스크립트(`kkokkkok-multi-research-poc/scripts/street-match.py --matcher aliked`)와 같은 설정입니다.
+- 파일 형식: JSON 한 줄(`version, model, width, height, count, dim`), 줄바꿈, 이어서 점 좌표(count×2)와 기술자(count×dim), 모두 float32. 사진당 약 1MB.
+- 기록에 남는 것: `run.photoFeatures`(상태, 버전, 점 개수)와 걸린 시간(`service.seconds.featuresAlongside`). 앱이 받는 검사 결과에는 아무것도 추가되지 않습니다.
+- 실패와 삭제: 뽑기에 실패하면 기록에 `status: failed`만 남고 분석은 그대로 끝납니다. 기록을 지우면 파일도 지워집니다. 분석 도중 지워진 기록에는 파일을 만들지 않습니다.
+- 켜는 조건: `FEATURES_PYTHON`이나 `FEATURES_URL`이 있을 때만. `ANALYSIS_PHOTO_FEATURES=false`로 끕니다. 상주 도구에 `features` 종류를 추가했습니다(`scripts/worker-server.py`).
+- 가중치: torch 캐시에 있는 `aliked-n16.pth`(2.7MB, BSD-3)만 씁니다. 없으면 받지 않고 실패합니다(`KKOK_FEATURES_DOWNLOAD=1`일 때만 받음).
+- 확인: 전체 테스트 160개 통과(1개 추가, 가짜 도구). 실제 프로그램으로 연구 사진 4장: 한 번 실행 4.0초, 상주 실행 0.3~1.1초, 상주 도구 준비 2.8초. 저장한 파일을 파이썬으로 다시 읽으면 연구 스크립트가 뽑은 값과 완전히 같습니다(4장 모두).
+- 확인하지 않은 것: 실제 서버로 사진 한 장을 끝까지 돌려 보지는 않았습니다(OCR·탐지와 CPU를 나눠 쓸 때의 시간). `kkokkkok-local/start.ps1`에 `FEATURES_PYTHON`을 넣지 않아서 로컬 실행에서는 아직 꺼져 있습니다. 이미 분석된 사진에는 파일이 없습니다.
+- 바뀐 파일: `location-cue-lab/scripts/features.py`(새 파일), `scripts/features-requirements.txt`(새 파일), `scripts/worker-server.py`, `lib/adapters.mjs`, `lib/tool-workers.mjs`, `lib/paper-store.mjs`, `analysis-server.mjs`, `README.md`, `.env.example`, `tests/analysis-server.test.mjs`
