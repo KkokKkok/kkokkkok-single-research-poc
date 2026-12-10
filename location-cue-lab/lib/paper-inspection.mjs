@@ -94,6 +94,8 @@ export function toInspection(run,{status=inspectionStatus(run),masks=true}={}){
       // A clue raised by a hit address guess is high either way: that was measured, not judged.
       modelRisk:rule.judged||rule.raised?rule.risk:null,humanRisk:null,
       ...(rule.raised?{raised:rule.raised}:{}),
+      // The clue's text, as the OCR read it, typed into the map: how many places came back (paper-ocr-names.mjs).
+      ...(rule.mapFound?{mapFound:rule.mapFound}:{}),
       modelReason:rule.judged?rule.basis:null,
       unit:rule.judged?rule.unit:null,unitLabel:rule.judged?RULE_UNITS[rule.unit].ko:null,
       ruleClass:rule.judged?rule.class:null,category:clue.taxonomy?.name??clue.category??null,

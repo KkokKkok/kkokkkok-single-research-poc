@@ -302,3 +302,27 @@ test('without a position the name keeps the sheet reading, and a position that c
     assert.equal(app.store.getRun(key).nameSearch,undefined);
   });
 });
+
+// The OCR's own reading goes to the same map, beside the model steps (paper-ocr-names.mjs).
+test('the OCR lines are typed into the map once the photo is read; the record keeps counts, and it can be turned off',async()=>{
+  const entries=[],asked=[];
+  const search=async query=>{asked.push(query);return query==='CAFE ONE'?{status:'resolved',total:1,places:[{title:'x',category:'',latitude:10.0036,longitude:20}]}:{status:'no_result',total:0,places:[]};};
+  await withApp({llm:fakeLlm(),names:{search,radiusM:1000},log:entry=>entries.push(entry)},async({send,settled,app})=>{
+    const key=randomUUID();
+    await send(await photo(),key,{}, {latitude:'10.0000000',longitude:'20.0000000'});
+    await settled(key);
+    // The name search and the OCR search both type the sign's text: the map is asked once.
+    assert.deepEqual(asked,['CAFE ONE']);
+    const kept=app.store.getRun(key).ocrSearch;
+    assert.equal(kept.status,'done');assert.deepEqual(kept.texts,[{kind:'line',lineIds:['ocr-0'],found:true,count:1,atLeast:false}]);
+    assert.ok(!/CAFE|latitude|10\.00/.test(JSON.stringify(kept)));
+    for(let i=0;i<100&&!entries.some(entry=>entry.state);i++)await new Promise(done=>setTimeout(done,10));
+    assert.deepEqual(entries.find(entry=>entry.step==='ocrSearch').ocrSearch,{status:'done',typed:1,found:1,unlinked:0,clues:1,searches:1});
+  });
+  await withApp({llm:fakeLlm(),names:{search,radiusM:1000},ocrSearch:false},async({send,settled,app})=>{
+    const key=randomUUID();
+    await send(await photo('#202020'),key,{}, {latitude:'10.0',longitude:'20.0'});
+    await settled(key);
+    assert.equal(app.store.getRun(key).ocrSearch,undefined);
+  });
+});

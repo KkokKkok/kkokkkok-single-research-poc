@@ -274,17 +274,46 @@ export const RAISED_NOTE='(단서 추정에 이용되어 등급이 증가하였�
 // (by 'name_search'), and a clue the sheet already reads as high is left as it is. A hit address
 // guess that names the clue comes first: its reason is the one kept.
 export const NAME_RAISED_NOTE='(지도에서 이 이름을 찾으면 이 장소가 나와 등급이 증가하였습니다)';
-const raisedNote=rule=>rule?.raised?(rule.raised.by==='name_search'?NAME_RAISED_NOTE:RAISED_NOTE):null;
+// Text the OCR read that leads to the place (owner's request of 2026-12-10; paper-ocr-names.mjs). The
+// OCR lines are typed into the map without a language model; a clue is tied to a line by the region
+// step. When a tied line's first result is the place the photo was taken at:
+//   - a clue the sheet reads as an identifier below high is raised (by 'ocr_search'), like a name
+//     the name search found. Another class (a chain's name, a slogan) is not raised: the first result
+//     of such a text being near says little, and on the research photos about 1 typed text in 100
+//     was "found" at another place too.
+//   - a clue the sheet itself reads as high keeps its risk and gets `mapFound`, the number of places
+//     the search returned, and a note that says it. A clue raised for another reason keeps that
+//     reason's note alone.
+// A hit address guess and the name search come first: their reason is the one kept.
+export const OCR_RAISED_NOTE='(사진의 글자를 지도에서 찾으면 이 장소가 나와 등급이 증가하였습니다)';
+// Short by the owner's wording of 2026-12-10 ("지도에서 해당 지점이 n곳으로 찾아짐").
+export const mapFoundNote=found=>`(지도에서 해당 지점이 ${found.count}곳${found.atLeast?' 이상':''}으로 찾아짐)`;
+const RAISED_NOTES={name_search:NAME_RAISED_NOTE,ocr_search:OCR_RAISED_NOTE};
+const raisedNote=rule=>rule?.raised?(RAISED_NOTES[rule.raised.by]??RAISED_NOTE):rule?.mapFound?mapFoundNote(rule.mapFound):null;
 export const withRaisedNote=(text,rule)=>{const note=raisedNote(rule);return note&&typeof text==='string'&&!text.endsWith(note)?`${text} ${note}`:text;};
+// clue id => {count,atLeast} for the clues one of whose OCR lines was found. A clue is tied to a line
+// by the region step (paper-regions.mjs: a text region `${clue.id}-ocr-${line.id}`), so before that
+// step nothing is tied. Of several found texts the one with the fewest places is kept.
+export function ocrFoundByClue(run){
+  const found=(run?.ocrSearch?.texts||[]).filter(text=>text.found),byClue=new Map();
+  if(!found.length)return byClue;
+  for(const clue of run.clues||[]){
+    const lineIds=new Set((clue.regions||[]).filter(region=>region.source==='paddleocr'&&region.id?.startsWith(`${clue.id}-ocr-`)).map(region=>region.id.slice(`${clue.id}-ocr-`.length)));
+    const mine=found.filter(text=>text.lineIds.some(id=>lineIds.has(id))).sort((a,b)=>a.count-b.count)[0];
+    if(mine)byClue.set(clue.id,{count:mine.count,atLeast:mine.atLeast});
+  }
+  return byClue;
+}
 export const nameFoundIds=run=>new Set((run?.nameSearch?.clues||[]).filter(entry=>entry.found).map(entry=>entry.clueId));
 // clue => judgement for the clues of one record, with the raise applied. ruleOf(clue) is the sheet's own reading.
 export function ruleFor(run){
-  const combo=guessCombination(run),raisedIds=new Set(combo&&combo.mode!=='untested'?combo.clueIds:[]),named=nameFoundIds(run);
+  const combo=guessCombination(run),raisedIds=new Set(combo&&combo.mode!=='untested'?combo.clueIds:[]),named=nameFoundIds(run),read=ocrFoundByClue(run);
   return clue=>{
-    const rule=ruleOf(clue);
-    if(rule.risk==='high')return rule;
+    const rule=ruleOf(clue),found=read.get(clue.id);
+    if(rule.risk==='high')return found?{...rule,mapFound:found}:rule;
     if(raisedIds.has(clue.id))return {...rule,risk:'high',raised:{from:rule.risk,by:combo.mode==='solo'?`address_guess_${combo.soloBy[clue.id]}`:'address_guess_combined'}};
-    return named.has(clue.id)?{...rule,risk:'high',raised:{from:rule.risk,by:'name_search'}}:rule;
+    if(named.has(clue.id))return {...rule,risk:'high',raised:{from:rule.risk,by:'name_search'}};
+    return found&&rule.judged&&rule.class==='identifier'?{...rule,risk:'high',raised:{from:rule.risk,by:'ocr_search'}}:rule;
   };
 }
 // {clues:{id:judgement}, counts:{high,medium,low}, judged, combinations:[...]} for one record.
